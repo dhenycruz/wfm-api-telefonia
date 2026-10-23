@@ -1,0 +1,353 @@
+from flask import Blueprint, g, jsonify, request
+from flask_cors import CORS
+from sqlalchemy import func
+
+from database.connection import db
+from database.models import SessaoUsuario, Usuarios
+from services.auth_service import AuthService
+from services.auth_middleware import require_permission
+from services.session_service import (
+    authenticate_token,
+    create_session,
+    expire_inactive_sessions,
+    extract_bearer_token,
+    inactivity_delta,
+    session_payload,
+    set_password,
+    utcnow,
+    verify_password,
+)
+
+
+auth_bp = Blueprint('auth_bp', __name__)
+CORS(auth_bp)
+
+
+@auth_bp.route('/login-externo', methods=['POST'])
+def login_externo_melhorado():
+    if not request.is_json:
+        return jsonify({'erro': "A requisição deve usar 'Content-Type: application/json'"}), 415
+    data = request.get_json(silent=True) or {}
+    if not data.get('name') or not data.get('password'):
+        return jsonify({'erro': "Parâmetros 'name' e 'password' são obrigatórios"}), 400
+    user_data, error = AuthService.login_and_get_user(data['name'], data['password'])
+    if error:
+        return jsonify({'erro': error}), 401
+    return jsonify({
+        'id': user_data['id'],
+        'name': user_data['fullname'],
+        'email': user_data['email'],
+    }), 200
+
+
+@auth_bp.route('/login', methods=['POST'])
+def login_simples():
+    data = request.get_json(silent=True) or {}
+    login = data.get('login')
+    password = data.get('senha')
+    if not login or not password:
+        return jsonify({'erro': 'Login e senha são obrigatórios'}), 400
+
+    usuario = Usuarios.query.filter_by(login=login).first()
+    password_ok = False
+    if usuario:
+        password_ok, _ = verify_password(usuario, password)
+    if not password_ok:
+        return jsonify({'erro': 'Login ou senha inválidos'}), 401
+
+    try:
+        sessao, token = create_session(
+            usuario,
+            ip_address=request.remote_addr,
+            user_agent=request.headers.get('User-Agent'),
+        )
+        db.session.commit()
+        return jsonify({
+            'mensagem': 'Login realizado com sucesso!',
+            # Campo legado preservado; agora contém o UUID auditável da sessão.
+            'id_log_acesso': sessao.id,
+            'usuario': usuario.to_dict(),
+            'token': token,
+            'sessao': session_payload(sessao),
+        }), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível criar a sessão'}), 500
+
+
+@auth_bp.route('/logout', methods=['POST'])
+def logout():
+    """Encerra apenas a sessão indicada pelo Bearer token e é idempotente."""
+    try:
+        token = extract_bearer_token(request.headers.get('Authorization'))
+        sessao, _, error = authenticate_token(token, allow_closed=True, lock=True)
+        if error:
+            return jsonify({'erro': error}), 401
+        if sessao.status == 'active' and sessao.encerrada_em is None:
+            sessao.status = 'logged_out'
+            sessao.encerrada_em = utcnow()
+            sessao.motivo_encerramento = 'logout'
+            sessao.updated_at = sessao.encerrada_em
+        db.session.commit()
+        return jsonify({
+            'mensagem': 'Logout registrado com sucesso',
+            'sessao': session_payload(sessao),
+        }), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível encerrar a sessão'}), 500
+
+
+@auth_bp.route('/logout-all', methods=['POST'])
+def logout_all():
+    now = utcnow()
+    try:
+        count = SessaoUsuario.query.filter(
+            SessaoUsuario.usuario_id == g.usuario_id,
+            SessaoUsuario.status == 'active',
+            SessaoUsuario.encerrada_em.is_(None),
+        ).update({
+            SessaoUsuario.status: 'revoked',
+            SessaoUsuario.encerrada_em: now,
+            SessaoUsuario.motivo_encerramento: 'logout_all',
+            SessaoUsuario.updated_at: now,
+        }, synchronize_session=False)
+        db.session.commit()
+        return jsonify({'mensagem': 'Sessões encerradas', 'sessoes_encerradas': count}), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível encerrar as sessões'}), 500
+
+
+@auth_bp.route('/session/heartbeat', methods=['POST'])
+def session_heartbeat():
+    now = utcnow()
+    try:
+        if g.session_id and g.usuario_id:
+            sessao = SessaoUsuario.query.filter_by(
+                id=g.session_id,
+                usuario_id=g.usuario_id,
+            ).with_for_update(of=SessaoUsuario).first()
+        else:
+            token = extract_bearer_token(request.headers.get('Authorization'))
+            sessao, _, error = authenticate_token(token, lock=True)
+            if error:
+                return jsonify({'erro': error}), 401
+        if not sessao or sessao.status != 'active' or sessao.encerrada_em is not None:
+            db.session.rollback()
+            return jsonify({'erro': 'Sessão encerrada'}), 401
+        sessao.ultima_atividade_em = now
+        sessao.updated_at = now
+        db.session.commit()
+        return jsonify({'sessao': session_payload(sessao)}), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível atualizar a sessão'}), 500
+
+
+@auth_bp.route('/usuarios/<int:user_id>/sessions/revoke', methods=['POST'])
+@require_permission('usuarios', 'encerrar_sessoes')
+def revoke_user_sessions(user_id):
+    """Revoga, administrativamente, todas as sessões ativas do usuário."""
+    try:
+        usuario = db.session.get(Usuarios, user_id)
+        if not usuario:
+            return jsonify({'erro': 'Usuário não encontrado'}), 404
+
+        now = utcnow()
+        count = SessaoUsuario.query.filter(
+            SessaoUsuario.usuario_id == user_id,
+            SessaoUsuario.status == 'active',
+            SessaoUsuario.encerrada_em.is_(None),
+        ).update({
+            SessaoUsuario.status: 'revoked',
+            SessaoUsuario.encerrada_em: now,
+            SessaoUsuario.motivo_encerramento: 'encerramento_administrativo',
+            SessaoUsuario.updated_at: now,
+        }, synchronize_session=False)
+        db.session.commit()
+        return jsonify({
+            'mensagem': 'Sessões encerradas com sucesso',
+            'revoked_sessions': count,
+            'sessoes_encerradas': count,
+        }), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível encerrar as sessões'}), 500
+
+
+@auth_bp.route('/usuarios/sessions/revoke-all', methods=['POST'])
+@require_permission('usuarios', 'encerrar_sessoes')
+def revoke_all_user_sessions():
+    """Revoga todas as sessões ativas, inclusive a sessão do solicitante."""
+    try:
+        now = utcnow()
+        count = SessaoUsuario.query.filter(
+            SessaoUsuario.status == 'active',
+            SessaoUsuario.encerrada_em.is_(None),
+        ).update({
+            SessaoUsuario.status: 'revoked',
+            SessaoUsuario.encerrada_em: now,
+            SessaoUsuario.motivo_encerramento: 'encerramento_administrativo_em_lote',
+            SessaoUsuario.updated_at: now,
+        }, synchronize_session=False)
+        db.session.commit()
+        return jsonify({
+            'mensagem': 'Todas as sessões ativas foram encerradas',
+            'revoked_sessions': count,
+            'sessoes_encerradas': count,
+        }), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível encerrar todas as sessões'}), 500
+
+
+def _session_history_response(data_key):
+    expire_inactive_sessions()
+    query = SessaoUsuario.query
+    usuario_id = request.args.get('id_usuario', type=int)
+    if usuario_id:
+        query = query.filter_by(usuario_id=usuario_id)
+    if request.args.get('apenas_online', 'false').lower() == 'true':
+        query = query.filter(
+            SessaoUsuario.status == 'active',
+            SessaoUsuario.encerrada_em.is_(None),
+        )
+    page = max(1, request.args.get('page', 1, type=int))
+    per_page = min(200, max(1, request.args.get('per_page', 50, type=int)))
+    pagination = query.order_by(SessaoUsuario.criada_em.desc()).paginate(
+        page=page, per_page=per_page, error_out=False,
+    )
+    payload = {
+        'total': pagination.total,
+        'total_logs': pagination.total,
+        'pages': pagination.pages,
+        'current_page': page,
+        'per_page': per_page,
+        data_key: [item.to_dict() for item in pagination.items],
+    }
+    return payload
+
+
+@auth_bp.route('/logs-acesso', methods=['GET'])
+def listar_logs_acesso():
+    try:
+        return jsonify(_session_history_response('data')), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível consultar o histórico'}), 500
+
+
+@auth_bp.route('/login_log_usuarios', methods=['GET'])
+def login_log_usuarios():
+    try:
+        expire_inactive_sessions()
+        cutoff = utcnow() - inactivity_delta()
+        active_filter = (
+            SessaoUsuario.status == 'active',
+            SessaoUsuario.encerrada_em.is_(None),
+            SessaoUsuario.ultima_atividade_em > cutoff,
+        )
+        active_sessions = db.session.query(func.count(SessaoUsuario.id)).filter(*active_filter).scalar() or 0
+        online = db.session.query(func.count(func.distinct(SessaoUsuario.usuario_id))).filter(*active_filter).scalar() or 0
+        total_users = db.session.query(func.count(Usuarios.id)).scalar() or 0
+
+        payload = _session_history_response('logs')
+        payload.pop('total', None)
+        payload.update({
+            'online': online,
+            'offline': max(0, total_users - online),
+            'active_sessions': active_sessions,
+        })
+        return jsonify(payload), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível consultar a presença'}), 500
+
+
+@auth_bp.route('/usuarios', methods=['GET', 'POST'])
+@auth_bp.route('/usuarios/<int:user_id>', methods=['GET', 'PUT', 'DELETE'])
+@require_permission('usuarios', 'gerenciar')
+def gerenciar_usuarios(user_id=None):
+    if request.method == 'GET':
+        if user_id:
+            usuario = db.session.get(Usuarios, user_id)
+            return (jsonify(usuario.to_dict()), 200) if usuario else (jsonify({'erro': 'Usuário não encontrado'}), 404)
+        return jsonify([usuario.to_dict() for usuario in Usuarios.query.all()]), 200
+
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        if not all(data.get(key) for key in ('nome', 'login', 'senha')):
+            return jsonify({'erro': 'Nome, login e senha são obrigatórios'}), 400
+        usuario = Usuarios(
+            nome=data['nome'], login=data['login'], perfil=data.get('perfil'),
+            equipe_filtro=data.get('equipe_filtro'), matricula=data.get('matricula'),
+            codigo_verificacao=data.get('codigo_verificacao'), primeiro_login=True,
+        )
+        set_password(usuario, data['senha'])
+        try:
+            db.session.add(usuario)
+            db.session.commit()
+            return jsonify({'mensagem': 'Criado com sucesso', 'usuario': usuario.to_dict()}), 201
+        except Exception:
+            db.session.rollback()
+            return jsonify({'erro': 'Login/matrícula já existe ou os dados são inválidos'}), 400
+
+    usuario = db.session.get(Usuarios, user_id) if user_id else None
+    if not usuario:
+        return jsonify({'erro': 'Usuário não encontrado'}), 404
+
+    if request.method == 'DELETE':
+        try:
+            db.session.delete(usuario)
+            db.session.commit()
+            return jsonify({'mensagem': f'Usuário {user_id} removido com sucesso'}), 200
+        except Exception:
+            db.session.rollback()
+            return jsonify({'erro': 'Não foi possível remover o usuário'}), 409
+
+    data = request.get_json(silent=True) or {}
+    for field in ('nome', 'login', 'perfil', 'equipe_filtro', 'matricula'):
+        if field in data:
+            setattr(usuario, field, data[field])
+    if data.get('senha'):
+        set_password(usuario, data['senha'])
+    if 'force_reset' in data:
+        usuario.force_reset = bool(data['force_reset'])
+    try:
+        db.session.commit()
+        return jsonify({'mensagem': 'Atualizado com sucesso', 'usuario': usuario.to_dict()}), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Possível conflito de login/matrícula'}), 400
+
+
+@auth_bp.route('/usuarios/<string:matricula>/primeiro-acesso', methods=['PUT'])
+def primeiro_acesso(matricula):
+    data = request.get_json(silent=True) or {}
+    password = data.get('senha')
+    verification_code = data.get('codigo_verificacao')
+    if not password or not verification_code:
+        return jsonify({'erro': 'Senha e código de verificação são obrigatórios'}), 400
+    usuario = Usuarios.query.filter_by(matricula=matricula).first()
+    if not usuario:
+        return jsonify({'erro': 'Usuário não encontrado'}), 404
+    if not usuario.primeiro_login or usuario.codigo_verificacao != verification_code:
+        return jsonify({'erro': 'Primeiro acesso indisponível ou código inválido'}), 403
+    set_password(usuario, password)
+    usuario.primeiro_login = False
+    usuario.codigo_verificacao = None
+    try:
+        db.session.commit()
+        return jsonify({'mensagem': 'Senha definida com sucesso. Você já pode fazer login.'}), 200
+    except Exception:
+        db.session.rollback()
+        return jsonify({'erro': 'Não foi possível definir a senha'}), 500
+
+
+@auth_bp.route('/usuarios/matricula/<string:matricula>', methods=['GET'])
+def buscar_usuario_matricula(matricula):
+    usuario = Usuarios.query.filter_by(matricula=matricula).first()
+    if not usuario:
+        return jsonify({'erro': 'Usuário não encontrado'}), 404
+    return jsonify(usuario.to_dict()), 200

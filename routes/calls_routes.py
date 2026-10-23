@@ -1,0 +1,240 @@
+from flask import Blueprint, request, jsonify
+from database.models import CallsReport
+from database.connection import db
+from datetime import datetime, timedelta
+
+from sqlalchemy import func
+
+calls_bp = Blueprint('calls_bp', __name__)
+
+def format_seconds(seconds):
+    """Formata segundos para HH:MM:SS"""
+    if not seconds:
+        return "00:00:00"
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+@calls_bp.route('/calls_report', methods=['GET'])
+def get_calls_report():
+    """
+    Retorna relatório de chamadas com filtros e tratamento de dados.
+    """
+    try:
+        # Filtros básicos
+        queue = request.args.get('queue')
+        uniqueid = request.args.get('uniqueid')
+        connectedlinename = request.args.get('connectedlinename')
+        transfertype = request.args.get('transfertype')
+        
+        # Filtros Booleanos (converter string 'true'/'false' para bool)
+        def parse_bool(val):
+            if val is None: return None
+            return val.lower() == 'true'
+
+        queuecallerabandon = parse_bool(request.args.get('queuecallerabandon'))
+        queuecallercomplete = parse_bool(request.args.get('queuecallercomplete'))
+        queuecallerexit = parse_bool(request.args.get('queuecallerexit'))
+        
+        # Filtros de Data (opcional, mas recomendado)
+        data_inicio = request.args.get('data_inicio')
+        data_fim = request.args.get('data_fim')
+
+        # Query Base
+        query = CallsReport.query
+
+        # Aplicação dos Filtros
+        if queue:
+            query = query.filter(CallsReport.queue == queue)
+        if uniqueid:
+            query = query.filter(CallsReport.uniqueid == uniqueid)
+        if connectedlinename:
+            query = query.filter(CallsReport.connectedlinename.ilike(f"%{connectedlinename}%"))
+        if transfertype:
+            query = query.filter(CallsReport.transfertype == transfertype)
+        
+        if queuecallerabandon is not None:
+            query = query.filter(CallsReport.queuecallerabandon == queuecallerabandon)
+        if queuecallercomplete is not None:
+            query = query.filter(CallsReport.queuecallercomplete == queuecallercomplete)
+        if queuecallerexit is not None:
+            query = query.filter(CallsReport.queuecallerexit == queuecallerexit)
+
+        if data_inicio:
+            try:
+                # Espera formato YYYY-MM-DD
+                dt_ini = datetime.strptime(data_inicio, '%Y-%m-%d')
+                query = query.filter(CallsReport.createdat >= dt_ini)
+            except ValueError:
+                pass # Ignora se data inválida
+        
+        if data_fim:
+            try:
+                dt_fim = datetime.strptime(data_fim, '%Y-%m-%d')
+                # Ajusta para final do dia
+                dt_fim = dt_fim + timedelta(days=1) - timedelta(seconds=1)
+                query = query.filter(CallsReport.createdat <= dt_fim)
+            except ValueError:
+                pass
+
+        # === CÁLCULO DE AGREGADOS (Antes da Paginação) ===
+        # TMA (Tempo Médio de Atendimento) e TME (Tempo Médio de Espera)
+        # Considerando apenas chamadas completadas para ambos por padrão de mercado (ou ajustar conforme necessidade)
+        
+        # === CÁLCULO DE AGREGADOS (Antes da Paginação) ===
+        # Ajuste Solicitado (Step 377):
+        # assigned: { "true": X, "false": Y }
+        # transfer: { "true": X, "false": Y }
+        # tma_assigned_true: TMA onde assigned=True
+        # tma_geral: TMA Geral
+        # total: count(assigned=True)
+        # total_tempo_falado: Soma(TalkTime) assigned=True
+
+        from sqlalchemy import or_, case
+        
+        # Definição de Coluna de Fim (End Time)
+        end_time_col = func.coalesce(
+            CallsReport.queuecallercompleteat,
+            CallsReport.queuecallerexitat,
+            CallsReport.queuecallerabandonat,
+            CallsReport.updatedat
+        )
+        duration_col = end_time_col - CallsReport.queuecallerjoinat
+        talk_duration_col = CallsReport.queuecallercompleteat - CallsReport.queuecallerleaveat
+        
+        # Query Única de Agregação (Mais performática)
+        # Calcula counts e somas condicionais
+        aggs = query.with_entities(
+            # Contagens Assigned
+            func.count(case((CallsReport.assigned == True, 1))).label('assigned_true'),
+            func.count(case((CallsReport.assigned == False, 1))).label('assigned_false'),
+            
+            # Contagens Transfer
+            func.count(case((CallsReport.transfer == True, 1))).label('transfer_true'),
+            func.count(case((CallsReport.transfer == False, 1))).label('transfer_false'),
+            
+            # Soma Durações e Counts para TMAs
+            # TMA Assigned True (Removido else_=0 para evitar erro de tipo Interval vs Integer)
+            func.sum(case((CallsReport.assigned == True, duration_col))).label('dur_assigned'),
+            func.count(case((CallsReport.assigned == True, 1))).label('count_assigned_calc'),
+            
+            # TMA Geral (Todos)
+            func.sum(duration_col).label('dur_geral'),
+            func.count(CallsReport.id_bd).label('count_geral'),
+            
+            # Total Tempo Falado (Assigned True) (Removido else_=0)
+            func.sum(case((CallsReport.assigned == True, talk_duration_col))).label('talk_assigned')
+        ).filter(
+            CallsReport.queuecallerjoinat != None # Necessário para calculo de duração
+        ).first()
+        
+        # Processando Resultados
+        assigned_true = 0
+        assigned_false = 0
+        transfer_true = 0
+        transfer_false = 0
+        tma_assigned_seconds = 0
+        tma_geral_seconds = 0
+        total_seconds_falado = 0
+        
+        if aggs:
+            assigned_true = aggs.assigned_true or 0
+            assigned_false = aggs.assigned_false or 0
+            transfer_true = aggs.transfer_true or 0
+            transfer_false = aggs.transfer_false or 0
+            
+            # Calculo TMA Assigned True
+            dur_assigned = aggs.dur_assigned
+            count_assigned = aggs.assigned_true or 0 # Usando o count direto
+            if dur_assigned and count_assigned > 0:
+                tma_assigned_seconds = dur_assigned.total_seconds() / count_assigned
+            
+            # Calculo TMA Geral
+            dur_geral = aggs.dur_geral
+            count_geral = aggs.count_geral or 0
+            if dur_geral and count_geral > 0:
+                tma_geral_seconds = dur_geral.total_seconds() / count_geral
+                
+            # Total Tempo Falado
+            talk_assigned = aggs.talk_assigned
+            if talk_assigned:
+                total_seconds_falado = talk_assigned.total_seconds()
+
+        # Formatando
+        tma_assigned_str = format_seconds(tma_assigned_seconds)
+        tma_geral_str = format_seconds(tma_geral_seconds)
+        total_tempo_falado_str = format_seconds(total_seconds_falado)
+
+        # Ordenação padrão: mais recentes primeiro
+        query = query.order_by(CallsReport.createdat.desc())
+        
+        # Paginação simples
+        page = request.args.get('page', 1, type=int)
+        per_page = request.args.get('per_page', 100, type=int)
+        
+        pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+        calls = pagination.items
+
+        results = []
+        for call in calls:
+            data = call.to_dict()
+            
+            # --- TRATAMENTO DE DADOS ---
+            status_chamada = "Desconhecido"
+            if call.queuecallercomplete:
+                status_chamada = "Atendida"
+            elif (call.queuecallerabandon and 
+                  call.queuecallerexitreason == 'ABANDONED' and 
+                  not call.queuecallercomplete and 
+                  not call.transfer):
+                status_chamada = "Abandonada"
+            elif call.transfer:
+                status_chamada = "Transferida"
+            elif call.queuecallerexit and not call.queuecallercomplete:
+                status_chamada = "Não Atendida / Saiu da Fila"
+
+            fila_destino = None
+            if call.transfer and call.transferexten:
+                PREFIXO = "xcallyQueueExtension"
+                if PREFIXO in call.transferexten:
+                    fila_destino = call.transferexten.replace(PREFIXO, "")
+            
+            duracao_fila = 0
+            if call.holdtime:
+                duracao_fila = call.holdtime
+            elif call.queuecallerleaveat and call.queuecallerjoinat:
+                 delta = call.queuecallerleaveat - call.queuecallerjoinat
+                 duracao_fila = int(delta.total_seconds())
+            
+            data['status_calculado'] = status_chamada
+            data['fila_destino_transferencia'] = fila_destino
+            data['duracao_fila_segundos'] = duracao_fila
+            
+            results.append(data)
+
+        # Retorno Estruturado
+        return jsonify({
+            'current_page': page,
+            'pages': pagination.pages,
+            'total_registros': pagination.total, # Total da paginação (Geral)
+            
+            # Métricas Solicitadas
+            'assigned': {
+                'true': assigned_true,
+                'false': assigned_false
+            },
+            'transfer': {
+                'true': transfer_true,
+                'false': transfer_false
+            },
+            'tma_assigned_true': tma_assigned_str,
+            'tma_geral': tma_geral_str,
+            'total': assigned_true, # Total solicitado (assigned=true)
+            'total_tempo_falado': total_tempo_falado_str,
+            
+            'data': results
+        })
+
+    except Exception as e:
+        print(f"Erro ao buscar report chamadas: {e}")
+        return jsonify({'error': 'Erro interno ao processar requisição'}), 500
