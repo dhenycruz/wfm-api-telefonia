@@ -18,7 +18,7 @@ PUBLIC_ENDPOINTS = {
     'auth_bp.logout',
 }
 
-MASTER_PROFILES = {'administrador', 'admin', 'dev', 'desenvolvedor'}
+MASTER_PROFILES = {'dev'}
 
 
 def _unauthorized(message):
