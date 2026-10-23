@@ -18,6 +18,8 @@ PUBLIC_ENDPOINTS = {
     'auth_bp.logout',
 }
 
+MASTER_PROFILES = {'administrador', 'admin', 'dev', 'desenvolvedor'}
+
 
 def _unauthorized(message):
     return jsonify({'erro': message}), 401
@@ -64,6 +66,7 @@ def init_auth_middleware(app):
 
 def require_profiles(*allowed_profiles):
     normalized = {value.casefold() for value in allowed_profiles}
+    normalized.update(MASTER_PROFILES)
 
     def decorator(view):
         @wraps(view)
@@ -84,7 +87,7 @@ def profile_has_permission(permission, subpermission=None):
     profile = getattr(g, 'perfil', None)
     if not profile:
         return False
-    if profile.casefold() in ('administrador', 'admin'):
+    if profile.casefold() in MASTER_PROFILES:
         return True
     return PermissaoPerfil.query.filter(
         func.lower(PermissaoPerfil.perfil) == profile.casefold(),
