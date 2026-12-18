@@ -15,6 +15,7 @@ from config import Config
 from database.connection import db
 from database.models import (
     FilasTelefonia,
+    Funcionarios,
     TelefoniaFilasConfig,
     TelefoniaPausasConfig,
     TelefoniaRamais,
@@ -140,65 +141,133 @@ def _ensure_postgres_compat_columns():
 
 def _seed_default_users():
     default_password = os.getenv("WFM_DEV_PASSWORD", "dev123")
+    op_password = os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")
+    sup_password = os.getenv("WFM_SUP_DEFAULT_PASSWORD", "sup123456")
+    admin_password = os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")
+
     users = [
         {
-            "nome": "Desenvolvedor Admin",
+            "nome": "Desenvolvedor Master",
             "login": "dev",
             "senha": default_password,
             "perfil": "dev",
             "equipe_filtro": "TODAS",
             "matricula": "DEV001",
+            "legacy_logins": [],
+            "legacy_names": [],
         },
         {
-            "nome": "Operador WebRTC 1001",
-            "login": "operador.1001",
-            "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456"),
+            "nome": "Ana Paula Costa",
+            "login": "ana.costa",
+            "senha": op_password,
             "perfil": "operador",
             "equipe_filtro": "Atendimento N1",
             "matricula": "OP1001",
+            "legacy_logins": ["operador.1001"],
+            "legacy_names": ["Operador WebRTC 1001"],
         },
         {
-            "nome": "Operador WebRTC 1002",
-            "login": "operador.1002",
-            "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456"),
+            "nome": "Bruno Henrique Lima",
+            "login": "bruno.lima",
+            "senha": op_password,
             "perfil": "operador",
             "equipe_filtro": "Atendimento N1",
             "matricula": "OP1002",
+            "legacy_logins": ["operador.1002"],
+            "legacy_names": ["Operador WebRTC 1002"],
         },
         {
-            "nome": "Supervisor Operacional",
+            "nome": "Carla Mendes Souza",
+            "login": "carla.souza",
+            "senha": op_password,
+            "perfil": "operador",
+            "equipe_filtro": "Atendimento N1",
+            "matricula": "OP1003",
+            "legacy_logins": ["operador.1003"],
+            "legacy_names": ["Operador WebRTC 1003"],
+        },
+        {
+            "nome": "Diego Ferreira Alves",
+            "login": "diego.alves",
+            "senha": op_password,
+            "perfil": "operador",
+            "equipe_filtro": "Suporte Técnico N2",
+            "matricula": "OP1004",
+            "legacy_logins": ["operador.1004"],
+            "legacy_names": ["Operador WebRTC 1004"],
+        },
+        {
+            "nome": "Mariana Ribeiro",
             "login": "supervisor",
-            "senha": os.getenv("WFM_SUP_DEFAULT_PASSWORD", "sup123456"),
+            "senha": sup_password,
             "perfil": "supervisor",
             "equipe_filtro": "TODAS",
             "matricula": "SUP001",
+            "legacy_logins": [],
+            "legacy_names": ["Supervisor Operacional"],
         },
         {
-            "nome": "Administrador Telefonia",
+            "nome": "Rafael Monteiro",
             "login": "admin",
-            "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123"),
+            "senha": admin_password,
             "perfil": "admin",
             "equipe_filtro": "TODAS",
             "matricula": "ADM001",
+            "legacy_logins": [],
+            "legacy_names": ["Administrador Telefonia"],
+        },
+        {
+            "nome": "Rafael Monteiro (Admin)",
+            "login": "rafael.admin",
+            "senha": admin_password,
+            "perfil": "admin",
+            "equipe_filtro": "TODAS",
+            "matricula": "ADM002",
+            "legacy_logins": [],
+            "legacy_names": [],
         },
     ]
 
     for item in users:
         existing = Usuarios.query.filter_by(login=item["login"]).first()
+        if not existing and item["legacy_logins"]:
+            for old_login in item["legacy_logins"]:
+                legacy_user = Usuarios.query.filter_by(login=old_login).first()
+                if legacy_user:
+                    legacy_user.login = item["login"]
+                    legacy_user.nome = item["nome"]
+                    existing = legacy_user
+                    db.session.commit()
+                    print(f"[✓] Usuário '{old_login}' atualizado para '{item['login']}' ({item['nome']}).")
+                    break
+
         if not existing:
+            matricula_val = item["matricula"]
+            if matricula_val and Usuarios.query.filter_by(matricula=matricula_val).first():
+                matricula_val = None
             new_user = Usuarios(
                 nome=item["nome"],
                 login=item["login"],
                 senha=generate_password_hash(item["senha"]),
                 perfil=item["perfil"],
                 equipe_filtro=item["equipe_filtro"],
-                matricula=item["matricula"],
+                matricula=matricula_val,
                 primeiro_login=False,
+                force_reset=False,
             )
             db.session.add(new_user)
             db.session.commit()
             print(f"[✓] Usuário '{item['login']}' criado com sucesso (perfil: {item['perfil']}).")
         else:
+            changed = False
+            if existing.nome in item["legacy_names"]:
+                existing.nome = item["nome"]
+                changed = True
+            if existing.force_reset:
+                existing.force_reset = False
+                changed = True
+            if changed:
+                db.session.commit()
             print(f"[✓] Usuário '{item['login']}' já existe (id: {existing.id}).")
 
 
@@ -259,14 +328,15 @@ def _seed_default_telephony():
 
     default_sip_secret = os.getenv("ASTERISK_SIP_DEFAULT_SECRET", "AvlisSip2026!")
     ramais_seed = [
-        ("1001", "Operador WebRTC 1001", "OP1001", "operador.1001", "atendimento_n1"),
-        ("1002", "Operador WebRTC 1002", "OP1002", "operador.1002", "atendimento_n1,suporte_n2"),
-        ("1003", "Operador WebRTC 1003", None, None, "atendimento_n1"),
-        ("1004", "Operador WebRTC 1004", None, None, "suporte_n2,retencao"),
+        ("1001", "Ana Paula Costa", "OP1001", "ana.costa", "atendimento_n1", "Atendimento N1"),
+        ("1002", "Bruno Henrique Lima", "OP1002", "bruno.lima", "atendimento_n1,suporte_n2", "Atendimento N1"),
+        ("1003", "Carla Mendes Souza", "OP1003", "carla.souza", "atendimento_n1", "Atendimento N1"),
+        ("1004", "Diego Ferreira Alves", "OP1004", "diego.alves", "suporte_n2,retencao", "Suporte Técnico N2"),
     ]
-    for ramal, display_name, matricula, login_user, queues in ramais_seed:
-        if not TelefoniaRamais.query.filter_by(ramal=ramal).first():
-            user_obj = Usuarios.query.filter_by(login=login_user).first() if login_user else None
+    for ramal, display_name, matricula, login_user, queues, celula in ramais_seed:
+        user_obj = Usuarios.query.filter_by(login=login_user).first() if login_user else None
+        existing_ramal = TelefoniaRamais.query.filter_by(ramal=ramal).first()
+        if not existing_ramal:
             db.session.add(
                 TelefoniaRamais(
                     ramal=ramal,
@@ -281,6 +351,32 @@ def _seed_default_telephony():
                     ativo=True,
                 )
             )
+        else:
+            if not existing_ramal.display_name or existing_ramal.display_name.startswith(("Operador WebRTC", "Operador 10")):
+                existing_ramal.display_name = display_name
+            if user_obj and not existing_ramal.usuario_id:
+                existing_ramal.usuario_id = user_obj.id
+            if matricula and not existing_ramal.matricula:
+                existing_ramal.matricula = matricula
+
+        existing_func = Funcionarios.query.filter_by(matricula=matricula).first()
+        if not existing_func:
+            db.session.add(
+                Funcionarios(
+                    matricula=matricula,
+                    nome_completo=display_name,
+                    status_atual="Ativo",
+                    cargo="Operador de Atendimento",
+                    supervisor="Mariana Ribeiro",
+                    coordenador="Rafael Monteiro",
+                    equipe="Operação Telefonia",
+                    celula=celula,
+                    canal="Voz WebRTC",
+                    queue=queues,
+                )
+            )
+        elif existing_func.nome_completo and existing_func.nome_completo.startswith("Operador WebRTC"):
+            existing_func.nome_completo = display_name
 
     for p in DEFAULT_PAUSES:
         if not TelefoniaPausasConfig.query.filter_by(codigo=p["codigo"]).first():

@@ -74,7 +74,7 @@ class TestTelephonyPhase1(unittest.TestCase):
             db.session.add(
                 Funcionarios(
                     matricula="OP1001",
-                    nome_completo="Operador WebRTC 1001",
+                    nome_completo="Ana Paula Costa",
                     status_atual="Ativo",
                     supervisor="Supervisor Teste",
                     coordenador="Coordenação Teste",
@@ -236,10 +236,10 @@ class TestTelephonyPhase1(unittest.TestCase):
         self.assertEqual(resp_health.status_code, 200)
         self.assertTrue(resp_health.get_json()["database"]["ok"])
 
-        # Login do operador 1001 e consulta da própria estação WebRTC
+        # Login da operadora Ana Paula Costa (ramal 1001) e consulta da própria estação WebRTC
         resp_login = self.client.post(
             "/api/login",
-            json={"login": "operador.1001", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
         )
         self.assertEqual(resp_login.status_code, 200)
         token = resp_login.get_json()["token"]
@@ -299,10 +299,10 @@ class TestTelephonyPhase1(unittest.TestCase):
         })
         self.processor.persist_intraday_snapshot()
 
-        # Login do operador
+        # Login da operadora Ana Paula Costa
         resp_login = self.client.post(
             "/api/login",
-            json={"login": "operador.1001", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
         )
         token = resp_login.get_json()["token"]
         headers = {"Authorization": f"Bearer {token}"}
@@ -355,9 +355,14 @@ class TestTelephonyPhase1(unittest.TestCase):
 
         resp_admin = self.client.post(
             "/api/login",
-            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+            json={"login": "rafael.admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
         )
         self.assertEqual(resp_admin.status_code, 200)
+        resp_admin_legacy = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin_legacy.status_code, 200)
         admin_headers = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
 
         resp_sup = self.client.post(
