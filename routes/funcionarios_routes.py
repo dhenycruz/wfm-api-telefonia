@@ -22,6 +22,18 @@ CORS(funcionarios_bp)
 
 # --- FUNÇÕES AUXILIARES (HELPERS) ---
 
+def _resolve_int_editor_id(dados):
+    """Extrai ID inteiro valido do editor, ignorando matriculas/strings como ADM001."""
+    if isinstance(dados, dict):
+        for candidate in (dados.get('id_usuario_alteracao'), dados.get('id_usuario_editor')):
+            if candidate is not None and candidate != '':
+                try:
+                    return int(candidate)
+                except (TypeError, ValueError):
+                    continue
+    return getattr(g, 'usuario_id', None)
+
+
 def filtrar_dados_model(model_class, dados):
     """
     Remove chaves do dicionário 'dados' que não existem nas colunas do model.
@@ -42,6 +54,7 @@ def processar_alteracoes(funcionario, dados_novos, nome_editor, id_editor):
     ignorar = [
         'id', 'criado_em', 'atualizado_em', 'matricula',
         'id_usuario_editor', 'nome_usuario_editor', 'usuario_editor',
+        'id_usuario_alteracao', 'alterado_por', 'usuario_logado', 'criado_por', 'usuario',
         # Relacionamentos (retornados pelo to_dict, mas não são colunas diretas)
         'dimensionamento', 'dimensionamentos',
         'historico_desligamento', 'desligamentos',
@@ -490,8 +503,8 @@ def criar_funcionario():
     matricula = dados.get('matricula')
     
     # --- 1. CAPTURA DOS DADOS DO USUÁRIO (AUDITORIA) ---
-    id_editor = dados.get('id_usuario_editor', g.usuario_id)
-    nome_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or g.usuario.nome
+    id_editor = _resolve_int_editor_id(dados)
+    nome_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or dados.get('alterado_por') or g.usuario.nome
     # ---------------------------------------------------
 
     if not matricula:
@@ -609,9 +622,9 @@ def atualizar_funcionario(matricula):
     dados = request.json
     
     # --- CAPTURA DOS DADOS DO USUÁRIO ---
-    # Tenta pegar ID e Nome. Se não vier, define padrão.
-    id_editor = dados.get('id_usuario_editor', g.usuario_id)
-    nome_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or g.usuario.nome
+    # Tenta pegar ID inteiro e Nome. Se não vier, define padrão.
+    id_editor = _resolve_int_editor_id(dados)
+    nome_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or dados.get('alterado_por') or g.usuario.nome
     # ------------------------------------
 
     try:
@@ -628,10 +641,11 @@ def atualizar_funcionario(matricula):
                     funcionario=funcionario,
                     ramal_number=dados.get('ramal') if 'ramal' in dados else funcionario.ramal,
                     queues=dados.get('queue') if 'queue' in dados else None,
+                    nome_completo=dados.get('nome_completo') or funcionario.nome_completo,
                     criar_no_rh=False,
                     editor_name=nome_editor,
                     editor_id=id_editor,
-                    reload_ami=('ramal' in dados or 'queue' in dados),
+                    reload_ami=('ramal' in dados or 'queue' in dados or 'nome_completo' in dados),
                 )
             db.session.commit()
             return jsonify({"mensagem": "Dados atualizados com sucesso"}), 200
@@ -671,9 +685,8 @@ def deletar_funcionario(matricula):
     dados = request.get_json(silent=True) or {}
     
     # --- 1. CAPTURA DOS DADOS DO USUÁRIO ---
-    # Prioriza o JSON, mas se quiser pode implementar fallback para args (query params)
-    id_editor = dados.get('id_usuario_editor', g.usuario_id)
-    nome_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or g.usuario.nome
+    id_editor = _resolve_int_editor_id(dados)
+    nome_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or dados.get('alterado_por') or g.usuario.nome
     # ---------------------------------------
 
     try:
@@ -747,8 +760,8 @@ def salvar_upsert():
         # A melhor prática aqui é chamar as funções, não as rotas.
         # Mas para simplificar, usarei a lógica direta:
         
-        usuario_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or g.usuario.nome
-        id_usuario_editor = dados.get('id_usuario_editor', g.usuario_id)
+        usuario_editor = dados.get('nome_usuario_editor') or dados.get('usuario_editor') or dados.get('alterado_por') or g.usuario.nome
+        id_usuario_editor = _resolve_int_editor_id(dados)
         try:
             processar_alteracoes(existe, dados, usuario_editor, id_usuario_editor)
             db.session.commit()

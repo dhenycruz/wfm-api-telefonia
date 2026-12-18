@@ -594,6 +594,22 @@ class TestTelephonyPhase1(unittest.TestCase):
             self.assertEqual(ramal_1006.matricula, "OP1006")
             self.assertEqual(ramal_1006.queues, "suporte_n2")
 
+            # Regressao: atualizar nome no RH enviando id_usuario_editor string (ex: ADM001) nao pode falhar no log INTEGER
+            resp_rename = self.client.put(
+                "/api/funcionarios/OP1001",
+                json={
+                    "nome_completo": "Ana Paula Costa Silva",
+                    "nome_usuario_editor": "Rafael Monteiro",
+                    "id_usuario_editor": "ADM001",
+                },
+                headers=admin_headers,
+            )
+            self.assertEqual(resp_rename.status_code, 200)
+            ana_user = Usuarios.query.filter_by(login="ana.costa").first()
+            ana_ramal = TelefoniaRamais.query.filter_by(ramal="1001").first()
+            self.assertEqual(ana_user.nome, "Ana Paula Costa Silva")
+            self.assertEqual(ana_ramal.display_name, "Ana Paula Costa Silva")
+
 
 if __name__ == "__main__":
     unittest.main()

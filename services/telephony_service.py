@@ -939,7 +939,7 @@ def sync_collaborator_bindings(
         )
         created_rh = True
     elif funcionario:
-        if resolved_nome and not funcionario.nome_completo:
+        if resolved_nome:
             funcionario.nome_completo = resolved_nome
         if cargo:
             funcionario.cargo = cargo
@@ -972,10 +972,13 @@ def sync_collaborator_bindings(
     # 2. Localiza Usuarios se ainda nao passado
     if not usuario and resolved_mat:
         usuario = Usuarios.query.filter_by(matricula=resolved_mat).first()
-    if usuario and resolved_mat and not usuario.matricula:
-        conflict = Usuarios.query.filter(Usuarios.matricula == resolved_mat, Usuarios.id != usuario.id).first()
-        if not conflict:
-            usuario.matricula = resolved_mat
+    if usuario:
+        if resolved_nome and nome_completo:
+            usuario.nome = resolved_nome
+        if resolved_mat and not usuario.matricula:
+            conflict = Usuarios.query.filter(Usuarios.matricula == resolved_mat, Usuarios.id != usuario.id).first()
+            if not conflict:
+                usuario.matricula = resolved_mat
 
     # 3. Vincula TelefoniaRamais (Asterisk WebRTC) se informado ramal
     ramal_cfg = None
