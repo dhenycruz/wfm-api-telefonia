@@ -46,6 +46,11 @@ def now_sp() -> datetime:
     return datetime.now(TZ_SAO_PAULO).replace(tzinfo=None, microsecond=0)
 
 
+def now_sp_iso() -> str:
+    """Retorna timestamp ISO com fuso explicito (-03:00) para parse seguro no navegador."""
+    return datetime.now(TZ_SAO_PAULO).replace(microsecond=0).isoformat()
+
+
 def _to_int(value: Any, default: int = 0) -> int:
     try:
         return int(float(str(value).strip()))
@@ -252,7 +257,7 @@ class AmiEventProcessor:
         op = self._resolve_operator(ramal)
         existing = self._get_agent_state(ramal) or {}
         now = now_sp()
-        now_iso = now.isoformat()
+        now_iso = now_sp_iso()
 
         active_queues = queues if queues is not None else existing.get("activeQueues", [])
         queue_csv = ", ".join(active_queues) if active_queues else op["queue"]

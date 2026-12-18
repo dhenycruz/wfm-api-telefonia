@@ -83,6 +83,33 @@ def create_session(usuario, ip_address=None, user_agent=None):
     return session, token
 
 
+def revoke_previous_sessions_for_single_browser(usuario, keep_session_id, now=None):
+    """Para operadores, permite apenas um navegador ativo por vez revogando sessões anteriores."""
+    perfil = (getattr(usuario, 'perfil', None) or '').lower().strip()
+    if perfil != 'operador':
+        return 0
+    now = now or utcnow()
+    count = (
+        SessaoUsuario.query
+        .filter(
+            SessaoUsuario.usuario_id == usuario.id,
+            SessaoUsuario.id != keep_session_id,
+            SessaoUsuario.status == ACTIVE,
+            SessaoUsuario.encerrada_em.is_(None),
+        )
+        .update(
+            {
+                SessaoUsuario.status: 'revoked',
+                SessaoUsuario.encerrada_em: now,
+                SessaoUsuario.motivo_encerramento: 'novo_login_outro_navegador',
+                SessaoUsuario.updated_at: now,
+            },
+            synchronize_session=False,
+        )
+    )
+    return count
+
+
 def session_payload(session):
     last_activity = _as_utc(session.ultima_atividade_em)
     return {
@@ -157,6 +184,15 @@ def authenticate_token(token, allow_closed=False, now=None, lock=False):
 def expire_inactive_sessions(now=None, reason='inatividade'):
     now = now or utcnow()
     cutoff = now - inactivity_delta()
+    to_expire = (
+        SessaoUsuario.query
+        .filter(
+            SessaoUsuario.status == ACTIVE,
+            SessaoUsuario.encerrada_em.is_(None),
+            SessaoUsuario.ultima_atividade_em <= cutoff,
+        )
+        .all()
+    )
     count = (
         SessaoUsuario.query
         .filter(
@@ -174,6 +210,23 @@ def expire_inactive_sessions(now=None, reason='inatividade'):
             synchronize_session=False,
         )
     )
+    if count:
+        for sess in to_expire:
+            if (sess.perfil or '').lower().strip() == 'operador':
+                still_active = SessaoUsuario.query.filter(
+                    SessaoUsuario.usuario_id == sess.usuario_id,
+                    SessaoUsuario.status == ACTIVE,
+                    SessaoUsuario.encerrada_em.is_(None),
+                ).first()
+                if not still_active:
+                    try:
+                        from services.telephony_service import force_disconnect_operator_telephony
+                        force_disconnect_operator_telephony(
+                            usuario_id=sess.usuario_id,
+                            matricula=sess.matricula,
+                        )
+                    except Exception:
+                        pass
     db.session.commit()
     return count
 

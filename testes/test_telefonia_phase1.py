@@ -454,6 +454,56 @@ class TestTelephonyPhase1(unittest.TestCase):
             403,
         )
 
+    def test_operator_single_browser_and_logout_disconnects_queue(self):
+        # 1. Operadora faz login no Navegador A
+        resp_a = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_a.status_code, 200)
+        token_a = resp_a.get_json()["token"]
+        headers_a = {"Authorization": f"Bearer {token_a}"}
+
+        # Simula operadora ativa em fila no Asterisk + timeline/login abertos
+        self.processor.process_event({
+            "Event": "QueueMemberAdded",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Paused": "0",
+        })
+        self.assertTrue(self.client.get("/api/telefonia/estacao", headers=headers_a).status_code == 200)
+
+        # 2. Mesmo usuario logando no Navegador B revoga sessao A automaticamente
+        resp_b = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_b.status_code, 200)
+        body_b = resp_b.get_json()
+        self.assertEqual(body_b["sessoes_anteriores_encerradas"], 1)
+        token_b = body_b["token"]
+        headers_b = {"Authorization": f"Bearer {token_b}"}
+
+        # Navegador A recebe 401 ao validar heartbeat; Navegador B segue ativo
+        self.assertEqual(self.client.post("/api/session/heartbeat", json={}, headers=headers_a).status_code, 401)
+        self.assertEqual(self.client.post("/api/session/heartbeat", json={}, headers=headers_b).status_code, 200)
+
+        # 3. Logout no Navegador B remove operador das filas Asterisk e fecha timeline/login
+        fake_ami = MagicMock()
+        fake_ami.__enter__.return_value = fake_ami
+        fake_ami.__exit__.return_value = None
+        fake_ami.queue_remove.return_value = {"Response": "Success"}
+
+        with patch("services.telephony_service.open_ami_client", return_value=fake_ami):
+            resp_logout = self.client.post("/api/logout", json={"motivo": "logout"}, headers=headers_b)
+            self.assertEqual(resp_logout.status_code, 200)
+
+        self.assertGreaterEqual(fake_ami.queue_remove.call_count, 1)
+        ramal_db = TelefoniaRamais.query.filter_by(ramal="1001").first()
+        self.assertEqual(ramal_db.status_registro, "offline")
+        self.assertIsNone(HistoricoLogin.query.filter_by(matricula="OP1001", logout_at=None).first())
+        self.assertIsNone(HistoricoEstadosTimeline.query.filter_by(matricula="OP1001", fim_estado=None).first())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,10 +12,15 @@ from services.session_service import (
     expire_inactive_sessions,
     extract_bearer_token,
     inactivity_delta,
+    revoke_previous_sessions_for_single_browser,
     session_payload,
     set_password,
     utcnow,
     verify_password,
+)
+from services.telephony_service import (
+    emit_telephony_socket,
+    force_disconnect_operator_telephony,
 )
 
 
@@ -61,7 +66,17 @@ def login_simples():
             ip_address=request.remote_addr,
             user_agent=request.headers.get('User-Agent'),
         )
+        evicted_count = revoke_previous_sessions_for_single_browser(usuario, sessao.id)
         db.session.commit()
+        if evicted_count:
+            emit_telephony_socket(
+                'session_revoked',
+                {
+                    'usuario_id': usuario.id,
+                    'keep_session_id': sessao.id,
+                    'reason': 'other_browser',
+                },
+            )
         return jsonify({
             'mensagem': 'Login realizado com sucesso!',
             # Campo legado preservado; agora contém o UUID auditável da sessão.
@@ -69,6 +84,7 @@ def login_simples():
             'usuario': usuario.to_dict(),
             'token': token,
             'sessao': session_payload(sessao),
+            'sessoes_anteriores_encerradas': evicted_count,
         }), 200
     except Exception:
         db.session.rollback()
@@ -77,17 +93,33 @@ def login_simples():
 
 @auth_bp.route('/logout', methods=['POST'])
 def logout():
-    """Encerra apenas a sessão indicada pelo Bearer token e é idempotente."""
+    """Encerra apenas a sessão indicada pelo Bearer token, desloga filas Asterisk e é idempotente."""
     try:
+        payload = request.get_json(silent=True) or {}
+        motivo = str(payload.get('motivo') or 'logout')[:60]
         token = extract_bearer_token(request.headers.get('Authorization'))
-        sessao, _, error = authenticate_token(token, allow_closed=True, lock=True)
+        sessao, usuario, error = authenticate_token(token, allow_closed=True, lock=True)
         if error:
             return jsonify({'erro': error}), 401
         if sessao.status == 'active' and sessao.encerrada_em is None:
             sessao.status = 'logged_out'
             sessao.encerrada_em = utcnow()
-            sessao.motivo_encerramento = 'logout'
+            sessao.motivo_encerramento = motivo
             sessao.updated_at = sessao.encerrada_em
+
+        if sessao.motivo_encerramento != 'novo_login_outro_navegador':
+            other_active = SessaoUsuario.query.filter(
+                SessaoUsuario.usuario_id == sessao.usuario_id,
+                SessaoUsuario.id != sessao.id,
+                SessaoUsuario.status == 'active',
+                SessaoUsuario.encerrada_em.is_(None),
+            ).first()
+            if not other_active:
+                force_disconnect_operator_telephony(
+                    usuario_id=sessao.usuario_id,
+                    matricula=(usuario.matricula if usuario else sessao.matricula),
+                )
+
         db.session.commit()
         return jsonify({
             'mensagem': 'Logout registrado com sucesso',
@@ -112,7 +144,12 @@ def logout_all():
             SessaoUsuario.motivo_encerramento: 'logout_all',
             SessaoUsuario.updated_at: now,
         }, synchronize_session=False)
+        force_disconnect_operator_telephony(usuario_id=g.usuario_id)
         db.session.commit()
+        emit_telephony_socket(
+            'session_revoked',
+            {'usuario_id': g.usuario_id, 'keep_session_id': None, 'reason': 'logout_all'},
+        )
         return jsonify({'mensagem': 'Sessões encerradas', 'sessoes_encerradas': count}), 200
     except Exception:
         db.session.rollback()
@@ -165,7 +202,12 @@ def revoke_user_sessions(user_id):
             SessaoUsuario.motivo_encerramento: 'encerramento_administrativo',
             SessaoUsuario.updated_at: now,
         }, synchronize_session=False)
+        force_disconnect_operator_telephony(usuario_id=user_id, matricula=usuario.matricula)
         db.session.commit()
+        emit_telephony_socket(
+            'session_revoked',
+            {'usuario_id': user_id, 'keep_session_id': None, 'reason': 'admin_revoke'},
+        )
         return jsonify({
             'mensagem': 'Sessões encerradas com sucesso',
             'revoked_sessions': count,
@@ -182,6 +224,10 @@ def revoke_all_user_sessions():
     """Revoga todas as sessões ativas, inclusive a sessão do solicitante."""
     try:
         now = utcnow()
+        active_ops = SessaoUsuario.query.filter(
+            SessaoUsuario.status == 'active',
+            SessaoUsuario.encerrada_em.is_(None),
+        ).all()
         count = SessaoUsuario.query.filter(
             SessaoUsuario.status == 'active',
             SessaoUsuario.encerrada_em.is_(None),
@@ -191,7 +237,15 @@ def revoke_all_user_sessions():
             SessaoUsuario.motivo_encerramento: 'encerramento_administrativo_em_lote',
             SessaoUsuario.updated_at: now,
         }, synchronize_session=False)
+        for sess in active_ops:
+            if (sess.perfil or '').lower().strip() == 'operador':
+                force_disconnect_operator_telephony(usuario_id=sess.usuario_id, matricula=sess.matricula)
         db.session.commit()
+        for sess in active_ops:
+            emit_telephony_socket(
+                'session_revoked',
+                {'usuario_id': sess.usuario_id, 'keep_session_id': None, 'reason': 'admin_revoke'},
+            )
         return jsonify({
             'mensagem': 'Todas as sessões ativas foram encerradas',
             'revoked_sessions': count,

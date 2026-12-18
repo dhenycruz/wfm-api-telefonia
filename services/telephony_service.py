@@ -11,6 +11,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 import redis
 from sqlalchemy import text
@@ -20,6 +21,8 @@ from database.connection import db
 from database.models import (
     FilasTelefonia,
     Funcionarios,
+    HistoricoEstadosTimeline,
+    HistoricoLogin,
     TelefoniaCurvasIntraday,
     TelefoniaFilasConfig,
     TelefoniaPausasConfig,
@@ -502,6 +505,15 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
     return {"written": written_files, "reloaded": reloaded}
 
 
+def emit_telephony_socket(event_name: str, payload: Dict[str, Any]) -> None:
+    """Emite evento Socket.IO de forma segura sem falhar em scripts/testes isolados."""
+    try:
+        from app import socketio
+        socketio.emit(event_name, payload)
+    except Exception:
+        pass
+
+
 def update_agent_redis_optimistic(
     ramal: str,
     *,
@@ -509,6 +521,7 @@ def update_agent_redis_optimistic(
     global_status: Optional[str] = None,
     pause_type: Optional[str] = None,
     active_queues: Optional[List[str]] = None,
+    status_registro: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     client = get_redis_client()
     if client is None:
@@ -516,10 +529,12 @@ def update_agent_redis_optimistic(
     try:
         raw = client.hget(REDIS_KEY_AGENTS, ramal)
         state = json.loads(raw) if raw else {"ramal": ramal}
-        now_iso = datetime.now().isoformat()
+        now_iso = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(microsecond=0).isoformat()
         if online is not None:
             state["online"] = online
             state["status"] = "Online" if online else "Offline"
+        if status_registro is not None:
+            state["status_registro"] = status_registro
         if global_status is not None:
             prev_status = state.get("globalStatus")
             state["globalStatus"] = global_status
@@ -548,6 +563,113 @@ def update_agent_redis_optimistic(
         return state
     except Exception:
         return None
+
+
+def force_disconnect_operator_telephony(
+    usuario_id: Optional[int] = None,
+    matricula: Optional[str] = None,
+) -> List[str]:
+    """
+    Ao encerrar sessão de um operador (logout, sessão revogada ou múltipla aba),
+    remove PJSIP/<ramal> de todas as filas do Asterisk, marca offline no Redis/BD
+    e fecha registros abertos de HistoricoLogin/HistoricoEstadosTimeline.
+    """
+    from sqlalchemy import or_
+
+    conditions = []
+    if usuario_id is not None:
+        conditions.append(TelefoniaRamais.usuario_id == usuario_id)
+    if matricula:
+        conditions.append(TelefoniaRamais.matricula == str(matricula).strip())
+    if not conditions:
+        return []
+
+    ramais = TelefoniaRamais.query.filter(or_(*conditions)).all()
+    if not ramais:
+        return []
+
+    all_queue_codes = [
+        c.asterisk_queue
+        for c in TelefoniaFilasConfig.query.all()
+        if getattr(c, "asterisk_queue", None)
+    ]
+    now_local = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None, microsecond=0)
+    disconnected_ramais: List[str] = []
+
+    redis_client = get_redis_client()
+    for ramal_cfg in ramais:
+        ramal = str(ramal_cfg.ramal).strip()
+        if not ramal:
+            continue
+
+        assigned = [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+        live_queues: List[str] = []
+        if redis_client is not None:
+            try:
+                raw_live = redis_client.hget(REDIS_KEY_AGENTS, ramal)
+                if raw_live:
+                    parsed = json.loads(raw_live)
+                    if isinstance(parsed.get("activeQueues"), list):
+                        live_queues = [str(q).strip() for q in parsed["activeQueues"] if str(q).strip()]
+            except Exception:
+                pass
+
+        queues_to_remove = list(dict.fromkeys([*assigned, *live_queues, *all_queue_codes]))
+        if queues_to_remove:
+            try:
+                with open_ami_client() as ami:
+                    for q in queues_to_remove:
+                        ami.queue_remove(queue=q, interface=f"PJSIP/{ramal}")
+            except (AmiError, OSError):
+                pass
+
+        ramal_cfg.status_registro = "offline"
+        mat_val = (ramal_cfg.matricula or matricula or "").strip()
+
+        if mat_val:
+            open_logins = HistoricoLogin.query.filter_by(matricula=mat_val, logout_at=None).all()
+            for row in open_logins:
+                row.logout_at = now_local
+
+            open_timelines = HistoricoEstadosTimeline.query.filter_by(matricula=mat_val, fim_estado=None).all()
+            for row in open_timelines:
+                row.fim_estado = now_local
+                if row.inicio_estado:
+                    start_naive = (
+                        row.inicio_estado.replace(tzinfo=None)
+                        if getattr(row.inicio_estado, "tzinfo", None)
+                        else row.inicio_estado
+                    )
+                    row.duracao_segundos = max(0, int((now_local - start_naive).total_seconds()))
+
+        updated_state = update_agent_redis_optimistic(
+            ramal,
+            online=False,
+            global_status="offline",
+            active_queues=[],
+            status_registro="offline",
+        )
+        emit_telephony_socket(
+            "agent_status_change",
+            updated_state
+            or {
+                "ramal": ramal,
+                "matricula": mat_val or ramal,
+                "online": False,
+                "globalStatus": "offline",
+                "activeQueues": [],
+                "status_registro": "offline",
+                "atividade_atual": "Desconectado",
+            },
+        )
+        disconnected_ramais.append(ramal)
+
+    if disconnected_ramais:
+        emit_telephony_socket(
+            "queue_update",
+            {"type": "telephony", "servidor": Config.ASTERISK_SERVER_NAME},
+        )
+    return disconnected_ramais
 
 
 def get_team_extensions_summary() -> List[Dict[str, Any]]:
