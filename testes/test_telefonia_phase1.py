@@ -504,6 +504,96 @@ class TestTelephonyPhase1(unittest.TestCase):
         self.assertIsNone(HistoricoLogin.query.filter_by(matricula="OP1001", logout_at=None).first())
         self.assertIsNone(HistoricoEstadosTimeline.query.filter_by(matricula="OP1001", fim_estado=None).first())
 
+    def test_unified_binding_users_rh_extensions_and_categories(self):
+        import tempfile
+
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "rafael.admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_headers = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        fake_ami = MagicMock()
+        fake_ami.__enter__.return_value = fake_ami
+        fake_ami.__exit__.return_value = None
+        fake_ami.command.return_value = {"Response": "Success"}
+
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(
+            os.environ, {"ASTERISK_CUSTOM_DIR": tmp_dir}
+        ), patch("services.telephony_service.open_ami_client", return_value=fake_ami):
+            # Admin cria novo Agent (operador) com auto-cadastro no RH e ramal 1005
+            resp_create = self.client.post(
+                "/api/usuarios",
+                json={
+                    "nome": "Fernanda Alves Pereira",
+                    "login": "fernanda.pereira",
+                    "senha": "op123456",
+                    "perfil": "operador",
+                    "matricula": "OP1005",
+                    "ramal": "1005",
+                    "queues": ["atendimento_n1"],
+                    "supervisor": "Mariana Ribeiro",
+                    "celula": "Atendimento N1",
+                    "canal": "Receptivo",
+                    "horario_entrada": "08:00",
+                    "horario_saida": "14:20",
+                    "carga_horaria": "06:20",
+                    "primeiro_login": False,
+                    "force_reset": False,
+                    "criar_no_rh": True,
+                },
+                headers=admin_headers,
+            )
+            self.assertEqual(resp_create.status_code, 201)
+            created_json = resp_create.get_json()
+            self.assertEqual(created_json["ramal"], "1005")
+            self.assertTrue(created_json["rh_criado"])
+
+            # Verifica se aparece no RH com matricula, ramal, canal e horario
+            resp_rh = self.client.get("/api/funcionarios/OP1005", headers=admin_headers)
+            self.assertEqual(resp_rh.status_code, 200)
+            rh_data = resp_rh.get_json()
+            self.assertEqual(rh_data["ramal"], "1005")
+            self.assertEqual(rh_data["canal"], "Receptivo")
+            self.assertEqual(rh_data["cargo"], "Operador de Atendimento")
+
+            # Verifica listagem /api/usuarios com categorias (agents, supervisores, staff)
+            resp_users = self.client.get("/api/usuarios", headers=admin_headers)
+            self.assertEqual(resp_users.status_code, 200)
+            users_list = resp_users.get_json()
+            cats = {u["login"]: u["categoria_perfil"] for u in users_list}
+            self.assertEqual(cats.get("fernanda.pereira"), "agents")
+            self.assertEqual(cats.get("supervisor"), "supervisores")
+            self.assertEqual(cats.get("camila.planejamento"), "staff")
+            fernanda_user = next(u for u in users_list if u["login"] == "fernanda.pereira")
+            self.assertEqual(fernanda_user["ramal"], "1005")
+            self.assertTrue(fernanda_user["funcionario_vinculado"])
+
+            # Funcionario criado via RH com ramal 1006 cria automaticamente TelefoniaRamais 1006
+            resp_func = self.client.post(
+                "/api/funcionarios",
+                json={
+                    "matricula": "OP1006",
+                    "nome_completo": "Gustavo Nunes",
+                    "cargo": "Operador de Atendimento",
+                    "supervisor": "Mariana Ribeiro",
+                    "celula": "Suporte Técnico N2",
+                    "canal": "Receptivo",
+                    "ramal": "1006",
+                    "queue": "suporte_n2",
+                    "horario_entrada": "10:00",
+                    "horario_saida": "16:20",
+                    "carga_horaria": "06:20",
+                },
+                headers=admin_headers,
+            )
+            self.assertEqual(resp_func.status_code, 201)
+            ramal_1006 = TelefoniaRamais.query.filter_by(ramal="1006").first()
+            self.assertIsNotNone(ramal_1006)
+            self.assertEqual(ramal_1006.matricula, "OP1006")
+            self.assertEqual(ramal_1006.queues, "suporte_n2")
+
 
 if __name__ == "__main__":
     unittest.main()

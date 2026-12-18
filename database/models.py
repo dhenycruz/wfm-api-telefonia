@@ -121,8 +121,9 @@ class Funcionarios(BaseModel):
     login_rede = db.Column(db.String(50))
     login_xcally = db.Column(db.String(50))
     login_sgd = db.Column(db.String(50))
+    ramal = db.Column(db.String(20), index=True)
 
-    # FILAS (Xcally) - filas do agente separadas por vírgula, ex: "GENERALISTA, HELP_DESK"
+    # FILAS - filas do agente separadas por vírgula, ex: "atendimento_n1, suporte_n2"
     queue = db.Column(db.Text, nullable=True)
 
     # CONTROLE
@@ -179,6 +180,7 @@ class Funcionarios(BaseModel):
             "login_rede": self.login_rede,
             "login_xcally": self.login_xcally,
             "login_sgd": self.login_sgd,
+            "ramal": self.ramal,
             "queue": self.queue,
             "criado_em": self.criado_em.isoformat() if self.criado_em else None,
             "atualizado_em": self.atualizado_em.isoformat() if self.atualizado_em else None,

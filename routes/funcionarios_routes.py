@@ -15,6 +15,7 @@ from database.models import (
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload, subqueryload, selectinload
+from services.telephony_service import parse_time_value, sync_collaborator_bindings
 
 funcionarios_bp = Blueprint("funcionarios_bp", __name__)
 CORS(funcionarios_bp)
@@ -63,6 +64,8 @@ def processar_alteracoes(funcionario, dados_novos, nome_editor, id_editor):
         str_novo = str(valor_novo) if valor_novo is not None else ""
 
         if str_antigo != str_novo:
+            if campo in ('horario_entrada', 'horario_saida'):
+                valor_novo = parse_time_value(valor_novo)
             detalhe = FuncionariosLogDetalhes(
                 campo_alterado=campo,
                 valor_antigo=str_antigo,
@@ -503,6 +506,11 @@ def criar_funcionario():
         # A função filtrar_dados_model é essencial aqui para remover 
         # campos extras como 'id_usuario_editor' que não existem na tabela de Funcionários
         dados_limpos = filtrar_dados_model(Funcionarios, dados)
+        for t_field in ('horario_entrada', 'horario_saida'):
+            if t_field in dados_limpos:
+                dados_limpos[t_field] = parse_time_value(dados_limpos[t_field])
+        if dados_limpos.get('ramal') and not dados_limpos.get('login_xcally'):
+            dados_limpos['login_xcally'] = str(dados_limpos['ramal']).strip()
         
         novo_funcionario = Funcionarios(**dados_limpos)
         
@@ -520,6 +528,19 @@ def criar_funcionario():
         
         # Adiciona o log na sessão
         db.session.add(novo_log)
+
+        ramal_informado = str(dados.get('ramal') or '').strip()
+        if ramal_informado or dados.get('queue'):
+            db.session.flush()
+            sync_collaborator_bindings(
+                funcionario=novo_funcionario,
+                ramal_number=ramal_informado or None,
+                queues=dados.get('queue'),
+                criar_no_rh=False,
+                editor_name=nome_editor,
+                editor_id=id_editor,
+                reload_ami=bool(ramal_informado),
+            )
 
         # --- 4. COMMIT (Salva Funcionário e Log juntos) ---
         db.session.commit()
@@ -602,6 +623,16 @@ def atualizar_funcionario(matricula):
         houve_mudanca = processar_alteracoes(funcionario, dados, nome_editor, id_editor)
 
         if houve_mudanca:
+            if 'ramal' in dados or 'queue' in dados or 'nome_completo' in dados:
+                sync_collaborator_bindings(
+                    funcionario=funcionario,
+                    ramal_number=dados.get('ramal') if 'ramal' in dados else funcionario.ramal,
+                    queues=dados.get('queue') if 'queue' in dados else None,
+                    criar_no_rh=False,
+                    editor_name=nome_editor,
+                    editor_id=id_editor,
+                    reload_ami=('ramal' in dados or 'queue' in dados),
+                )
             db.session.commit()
             return jsonify({"mensagem": "Dados atualizados com sucesso"}), 200
         else:

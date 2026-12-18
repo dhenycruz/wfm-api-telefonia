@@ -22,6 +22,7 @@ from services.ami_client import AmiError
 from services.auth_middleware import require_profiles
 from services.telephony_service import (
     check_system_health,
+    enrich_user_dict,
     get_live_active_calls,
     get_live_agents_payload,
     get_live_pauses,
@@ -32,6 +33,7 @@ from services.telephony_service import (
     open_ami_client,
     resolve_user_extension,
     sync_asterisk_custom_configs,
+    sync_collaborator_bindings,
     update_agent_redis_optimistic,
 )
 
@@ -230,15 +232,12 @@ def remover_pausa_telefonia(pausa_id: int):
 @require_profiles("admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
 def listar_usuarios_telefonia():
     users = Usuarios.query.order_by(Usuarios.nome).all()
+    ramais_all = TelefoniaRamais.query.all()
+    ramais_by_uid = {r.usuario_id: r for r in ramais_all if r.usuario_id}
+    ramais_by_mat = {str(r.matricula).strip(): r for r in ramais_all if r.matricula}
+    funcs_by_mat = {str(f.matricula).strip(): f for f in Funcionarios.query.all() if f.matricula}
     return jsonify([
-        {
-            "id": u.id,
-            "nome": u.nome,
-            "login": u.login,
-            "perfil": u.perfil,
-            "matricula": u.matricula,
-            "equipe_filtro": u.equipe_filtro,
-        }
+        enrich_user_dict(u, ramais_by_uid, ramais_by_mat, funcs_by_mat)
         for u in users
     ]), 200
 
@@ -296,6 +295,16 @@ def atualizar_ramal(ramal_id: int):
     if "ativo" in data:
         ramal_cfg.ativo = bool(data["ativo"])
 
+    db.session.flush()
+    sync_collaborator_bindings(
+        usuario=db.session.get(Usuarios, ramal_cfg.usuario_id) if ramal_cfg.usuario_id else None,
+        ramal_number=ramal_cfg.ramal,
+        queues=ramal_cfg.queues,
+        criar_no_rh=bool(data.get("criar_no_rh", False)),
+        nome_completo=ramal_cfg.display_name,
+        matricula=ramal_cfg.matricula,
+        reload_ami=False,
+    )
     db.session.commit()
     sync_asterisk_custom_configs(reload_ami=True)
     return jsonify(ramal_cfg.to_dict(include_secret=False)), 200
@@ -341,6 +350,16 @@ def criar_ou_atualizar_ramal():
             existing.queues = queues_str
         if "ativo" in data:
             existing.ativo = bool(data["ativo"])
+        db.session.flush()
+        sync_collaborator_bindings(
+            usuario=db.session.get(Usuarios, existing.usuario_id) if existing.usuario_id else None,
+            ramal_number=existing.ramal,
+            queues=existing.queues,
+            criar_no_rh=bool(data.get("criar_no_rh", False)),
+            nome_completo=existing.display_name,
+            matricula=existing.matricula,
+            reload_ami=False,
+        )
         db.session.commit()
         sync_asterisk_custom_configs(reload_ami=True)
         return jsonify(existing.to_dict(include_secret=False)), 200
@@ -349,7 +368,7 @@ def criar_ou_atualizar_ramal():
         ramal=ramal,
         sip_username=str(data.get("sip_username") or ramal).strip(),
         sip_secret=str(data.get("sip_secret") or os.getenv("ASTERISK_SIP_DEFAULT_SECRET", "AvlisSip2026!")),
-        display_name=data.get("display_name") or f"Operador {ramal}",
+        display_name=data.get("display_name") or f"Ramal {ramal}",
         webrtc_enabled=bool(data.get("webrtc_enabled", True)),
         matricula=data.get("matricula"),
         usuario_id=data.get("usuario_id"),
@@ -357,6 +376,16 @@ def criar_ou_atualizar_ramal():
         ativo=True,
     )
     db.session.add(novo)
+    db.session.flush()
+    sync_collaborator_bindings(
+        usuario=db.session.get(Usuarios, novo.usuario_id) if novo.usuario_id else None,
+        ramal_number=novo.ramal,
+        queues=novo.queues,
+        criar_no_rh=bool(data.get("criar_no_rh", False)),
+        nome_completo=novo.display_name,
+        matricula=novo.matricula,
+        reload_ami=False,
+    )
     db.session.commit()
     sync_asterisk_custom_configs(reload_ami=True)
     return jsonify(novo.to_dict(include_secret=False)), 201

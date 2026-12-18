@@ -3,7 +3,7 @@ from flask_cors import CORS
 from sqlalchemy import func
 
 from database.connection import db
-from database.models import SessaoUsuario, Usuarios
+from database.models import Funcionarios, SessaoUsuario, TelefoniaRamais, Usuarios
 from services.auth_service import AuthService
 from services.auth_middleware import require_permission
 from services.session_service import (
@@ -20,7 +20,9 @@ from services.session_service import (
 )
 from services.telephony_service import (
     emit_telephony_socket,
+    enrich_user_dict,
     force_disconnect_operator_telephony,
+    sync_collaborator_bindings,
 )
 
 
@@ -324,28 +326,72 @@ def login_log_usuarios():
 @require_permission('usuarios', 'gerenciar')
 def gerenciar_usuarios(user_id=None):
     if request.method == 'GET':
+        ramais_all = TelefoniaRamais.query.all()
+        ramais_by_uid = {r.usuario_id: r for r in ramais_all if r.usuario_id}
+        ramais_by_mat = {str(r.matricula).strip(): r for r in ramais_all if r.matricula}
+        funcs_by_mat = {str(f.matricula).strip(): f for f in Funcionarios.query.all() if f.matricula}
+
         if user_id:
             usuario = db.session.get(Usuarios, user_id)
-            return (jsonify(usuario.to_dict()), 200) if usuario else (jsonify({'erro': 'Usuário não encontrado'}), 404)
-        return jsonify([usuario.to_dict() for usuario in Usuarios.query.all()]), 200
+            if not usuario:
+                return jsonify({'erro': 'Usuário não encontrado'}), 404
+            return jsonify(enrich_user_dict(usuario, ramais_by_uid, ramais_by_mat, funcs_by_mat)), 200
+        return jsonify([
+            enrich_user_dict(usuario, ramais_by_uid, ramais_by_mat, funcs_by_mat)
+            for usuario in Usuarios.query.order_by(Usuarios.nome).all()
+        ]), 200
 
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
         if not all(data.get(key) for key in ('nome', 'login', 'senha')):
             return jsonify({'erro': 'Nome, login e senha são obrigatórios'}), 400
+        primeiro_login_flag = bool(data.get('primeiro_login', True))
+        force_reset_flag = bool(data.get('force_reset', primeiro_login_flag))
         usuario = Usuarios(
-            nome=data['nome'], login=data['login'], perfil=data.get('perfil'),
-            equipe_filtro=data.get('equipe_filtro'), matricula=data.get('matricula'),
-            codigo_verificacao=data.get('codigo_verificacao'), primeiro_login=True,
+            nome=data['nome'],
+            login=data['login'],
+            perfil=data.get('perfil') or 'operador',
+            equipe_filtro=data.get('equipe_filtro') or data.get('celula') or 'TODAS',
+            matricula=data.get('matricula') or None,
+            codigo_verificacao=data.get('codigo_verificacao'),
+            primeiro_login=primeiro_login_flag,
+            force_reset=force_reset_flag,
         )
         set_password(usuario, data['senha'])
         try:
             db.session.add(usuario)
+            db.session.flush()
+            sync_info = sync_collaborator_bindings(
+                usuario=usuario,
+                ramal_number=data.get('ramal'),
+                queues=data.get('queues'),
+                criar_no_rh=bool(data.get('criar_no_rh', True)),
+                nome_completo=data.get('nome'),
+                matricula=data.get('matricula'),
+                perfil=usuario.perfil,
+                cargo=data.get('cargo'),
+                supervisor=data.get('supervisor'),
+                coordenador=data.get('coordenador'),
+                celula=data.get('celula'),
+                equipe=data.get('equipe') or data.get('equipe_filtro'),
+                canal=data.get('canal'),
+                horario_entrada=data.get('horario_entrada'),
+                horario_saida=data.get('horario_saida'),
+                carga_horaria=data.get('carga_horaria'),
+                editor_name=getattr(getattr(g, 'usuario', None), 'nome', 'Sistema WFM'),
+                editor_id=getattr(g, 'usuario_id', None),
+                reload_ami=bool(data.get('ramal')),
+            )
             db.session.commit()
-            return jsonify({'mensagem': 'Criado com sucesso', 'usuario': usuario.to_dict()}), 201
-        except Exception:
+            return jsonify({
+                'mensagem': 'Criado com sucesso',
+                'usuario': enrich_user_dict(usuario),
+                'ramal': sync_info.get('ramal'),
+                'rh_criado': sync_info.get('created_rh'),
+            }), 201
+        except Exception as exc:
             db.session.rollback()
-            return jsonify({'erro': 'Login/matrícula já existe ou os dados são inválidos'}), 400
+            return jsonify({'erro': f'Login/matrícula já existe ou dados inválidos ({exc})'}), 400
 
     usuario = db.session.get(Usuarios, user_id) if user_id else None
     if not usuario:
@@ -353,6 +399,9 @@ def gerenciar_usuarios(user_id=None):
 
     if request.method == 'DELETE':
         try:
+            force_disconnect_operator_telephony(usuario_id=usuario.id, matricula=usuario.matricula)
+            for r in TelefoniaRamais.query.filter_by(usuario_id=usuario.id).all():
+                r.usuario_id = None
             db.session.delete(usuario)
             db.session.commit()
             return jsonify({'mensagem': f'Usuário {user_id} removido com sucesso'}), 200
@@ -363,14 +412,39 @@ def gerenciar_usuarios(user_id=None):
     data = request.get_json(silent=True) or {}
     for field in ('nome', 'login', 'perfil', 'equipe_filtro', 'matricula'):
         if field in data:
-            setattr(usuario, field, data[field])
+            setattr(usuario, field, data[field] or None if field == 'matricula' else data[field])
     if data.get('senha'):
         set_password(usuario, data['senha'])
     if 'force_reset' in data:
         usuario.force_reset = bool(data['force_reset'])
+    if 'primeiro_login' in data:
+        usuario.primeiro_login = bool(data['primeiro_login'])
     try:
+        db.session.flush()
+        if any(k in data for k in ('ramal', 'queues', 'matricula', 'nome', 'perfil', 'supervisor', 'celula', 'cargo', 'canal', 'criar_no_rh')):
+            sync_collaborator_bindings(
+                usuario=usuario,
+                ramal_number=data.get('ramal'),
+                queues=data.get('queues'),
+                criar_no_rh=bool(data.get('criar_no_rh', False)),
+                nome_completo=data.get('nome'),
+                matricula=usuario.matricula,
+                perfil=usuario.perfil,
+                cargo=data.get('cargo'),
+                supervisor=data.get('supervisor'),
+                coordenador=data.get('coordenador'),
+                celula=data.get('celula'),
+                equipe=data.get('equipe') or data.get('equipe_filtro'),
+                canal=data.get('canal'),
+                horario_entrada=data.get('horario_entrada'),
+                horario_saida=data.get('horario_saida'),
+                carga_horaria=data.get('carga_horaria'),
+                editor_name=getattr(getattr(g, 'usuario', None), 'nome', 'Sistema WFM'),
+                editor_id=getattr(g, 'usuario_id', None),
+                reload_ami=bool(data.get('ramal') or data.get('queues')),
+            )
         db.session.commit()
-        return jsonify({'mensagem': 'Atualizado com sucesso', 'usuario': usuario.to_dict()}), 200
+        return jsonify({'mensagem': 'Atualizado com sucesso', 'usuario': enrich_user_dict(usuario)}), 200
     except Exception:
         db.session.rollback()
         return jsonify({'erro': 'Possível conflito de login/matrícula'}), 400

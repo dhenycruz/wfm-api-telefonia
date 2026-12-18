@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -21,6 +21,7 @@ from database.connection import db
 from database.models import (
     FilasTelefonia,
     Funcionarios,
+    FuncionariosLog,
     HistoricoEstadosTimeline,
     HistoricoLogin,
     TelefoniaCurvasIntraday,
@@ -725,3 +726,328 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
             }
         )
     return rows
+
+
+def parse_time_value(raw: Any) -> Optional[time]:
+    """Converte strings HH:MM ou HH:MM:SS para datetime.time de forma segura."""
+    if raw is None:
+        return None
+    if isinstance(raw, time):
+        return raw
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return datetime.strptime(txt[:8], fmt).time()
+        except ValueError:
+            continue
+    return None
+
+
+def classify_profile_category(perfil: Optional[str]) -> str:
+    """Agrupa perfis de acesso em Agents, Supervisores ou Staff."""
+    p = str(perfil or "").lower().strip()
+    if p in ("operador", "agent", "agente"):
+        return "agents"
+    if p in ("supervisor", "supervisor_treinamento", "coordenacao", "coordenador"):
+        return "supervisores"
+    return "staff"
+
+
+def default_cargo_for_profile(perfil: Optional[str]) -> str:
+    p = str(perfil or "").lower().strip()
+    mapping = {
+        "operador": "Operador de Atendimento",
+        "supervisor": "Supervisor de Atendimento",
+        "supervisor_treinamento": "Supervisor de Treinamento",
+        "coordenacao": "Coordenador de Operações",
+        "planejamento_trafego": "Analista de Planejamento WFM",
+        "gerencial": "Gerente de Operações",
+        "admin": "Administrador WFM / Telefonia",
+        "dev": "Desenvolvedor / Staff",
+        "tv": "Visualizador Wallboard",
+    }
+    return mapping.get(p, "Operador de Atendimento")
+
+
+def get_next_free_extension(start: int = 1001) -> str:
+    existing = {str(r.ramal).strip() for r in TelefoniaRamais.query.all() if r.ramal}
+    candidate = max(1001, start)
+    while str(candidate) in existing:
+        candidate += 1
+    return str(candidate)
+
+
+def enrich_user_dict(
+    user_obj: Usuarios,
+    ramais_by_uid: Optional[Dict[int, TelefoniaRamais]] = None,
+    ramais_by_mat: Optional[Dict[str, TelefoniaRamais]] = None,
+    funcs_by_mat: Optional[Dict[str, Funcionarios]] = None,
+) -> Dict[str, Any]:
+    """Combina dados do usuario com ramal SIP vinculado e cadastro no RH."""
+    base = user_obj.to_dict()
+    mat = str(user_obj.matricula or "").strip()
+
+    ramal_obj = None
+    if ramais_by_uid is not None:
+        ramal_obj = ramais_by_uid.get(user_obj.id)
+    else:
+        ramal_obj = TelefoniaRamais.query.filter_by(usuario_id=user_obj.id).first()
+
+    if not ramal_obj and mat:
+        if ramais_by_mat is not None:
+            ramal_obj = ramais_by_mat.get(mat)
+        else:
+            ramal_obj = TelefoniaRamais.query.filter_by(matricula=mat).first()
+
+    func_obj = None
+    if mat:
+        if funcs_by_mat is not None:
+            func_obj = funcs_by_mat.get(mat)
+        else:
+            func_obj = Funcionarios.query.filter_by(matricula=mat).first()
+
+    ramal_val = (ramal_obj.ramal if ramal_obj else None) or (func_obj.ramal if func_obj else None)
+    queues_val = [
+        q.strip()
+        for q in ((ramal_obj.queues if ramal_obj else None) or (func_obj.queue if func_obj else None) or "").split(",")
+        if q.strip()
+    ]
+    base["categoria_perfil"] = classify_profile_category(user_obj.perfil)
+    base["ramal"] = ramal_val
+    base["queues"] = queues_val
+    base["funcionario_vinculado"] = bool(func_obj)
+    base["cargo"] = func_obj.cargo if func_obj else default_cargo_for_profile(user_obj.perfil)
+    base["supervisor"] = func_obj.supervisor if func_obj else None
+    base["coordenador"] = func_obj.coordenador if func_obj else None
+    base["celula"] = func_obj.celula if func_obj else user_obj.equipe_filtro
+    base["canal"] = func_obj.canal if func_obj else None
+    base["horario_entrada"] = (
+        func_obj.horario_entrada.strftime("%H:%M") if func_obj and func_obj.horario_entrada else None
+    )
+    base["horario_saida"] = (
+        func_obj.horario_saida.strftime("%H:%M") if func_obj and func_obj.horario_saida else None
+    )
+    base["carga_horaria"] = func_obj.carga_horaria if func_obj else None
+    return base
+
+
+def sync_collaborator_bindings(
+    *,
+    usuario: Optional[Usuarios] = None,
+    funcionario: Optional[Funcionarios] = None,
+    ramal_number: Optional[str] = None,
+    queues: Optional[Any] = None,
+    criar_no_rh: bool = True,
+    nome_completo: Optional[str] = None,
+    matricula: Optional[str] = None,
+    perfil: Optional[str] = None,
+    cargo: Optional[str] = None,
+    supervisor: Optional[str] = None,
+    coordenador: Optional[str] = None,
+    celula: Optional[str] = None,
+    equipe: Optional[str] = None,
+    canal: Optional[str] = None,
+    horario_entrada: Optional[Any] = None,
+    horario_saida: Optional[Any] = None,
+    carga_horaria: Optional[str] = None,
+    editor_name: str = "Sistema WFM",
+    editor_id: Optional[int] = None,
+    reload_ami: bool = True,
+) -> Dict[str, Any]:
+    """
+    Sincroniza de forma bidirecional Usuarios <-> Funcionarios (RH) <-> TelefoniaRamais (Asterisk),
+    garantindo que operadores tenham matricula, ramal, cargo, supervisor, canal e filas alinhados.
+    """
+    resolved_mat = str(
+        matricula
+        or (funcionario.matricula if funcionario else None)
+        or (usuario.matricula if usuario else None)
+        or ""
+    ).strip() or None
+
+    resolved_nome = str(
+        nome_completo
+        or (funcionario.nome_completo if funcionario else None)
+        or (usuario.nome if usuario else None)
+        or ""
+    ).strip()
+
+    resolved_perfil = str(perfil or (usuario.perfil if usuario else None) or "operador").strip().lower()
+
+    if queues is not None:
+        if isinstance(queues, list):
+            queues_csv = ",".join(str(q).strip() for q in queues if str(q).strip())
+        else:
+            queues_csv = ",".join(q.strip() for q in str(queues).split(",") if q.strip())
+    else:
+        queues_csv = None
+
+    raw_ramal = str(ramal_number).strip() if ramal_number is not None else ""
+    if raw_ramal.lower() == "auto":
+        resolved_ramal = get_next_free_extension()
+    elif raw_ramal:
+        resolved_ramal = raw_ramal
+    else:
+        resolved_ramal = None
+
+    # 1. Localiza ou cria Funcionario (RH) se houver matricula
+    if not funcionario and resolved_mat:
+        funcionario = Funcionarios.query.filter_by(matricula=resolved_mat).first()
+
+    created_rh = False
+    if not funcionario and criar_no_rh and resolved_mat and resolved_nome:
+        default_canal = canal or (
+            "Receptivo"
+            if resolved_perfil in ("operador", "supervisor", "supervisor_treinamento")
+            else "Gestão"
+        )
+        ent_time = parse_time_value(horario_entrada)
+        sai_time = parse_time_value(horario_saida)
+        if not ent_time and resolved_perfil == "operador":
+            ent_time = parse_time_value("08:00:00")
+            sai_time = sai_time or parse_time_value("14:20:00")
+            carga_horaria = carga_horaria or "06:20"
+
+        funcionario = Funcionarios(
+            matricula=resolved_mat,
+            nome_completo=resolved_nome,
+            status_atual="Ativo",
+            cargo=cargo or default_cargo_for_profile(resolved_perfil),
+            celula=celula or ("Atendimento N1" if resolved_perfil == "operador" else "Gestão"),
+            equipe=equipe or celula or ("Operação Telefonia" if resolved_perfil == "operador" else "Staff / Gestão"),
+            canal=default_canal,
+            supervisor=supervisor or ("Mariana Ribeiro" if resolved_perfil == "operador" else None),
+            coordenador=coordenador or "Rafael Monteiro",
+            horario_entrada=ent_time,
+            horario_saida=sai_time,
+            carga_horaria=carga_horaria or ("06:20" if resolved_perfil == "operador" else "08:48"),
+            ramal=resolved_ramal,
+            login_xcally=resolved_ramal,
+            queue=queues_csv if queues_csv is not None else ("atendimento_n1" if resolved_perfil == "operador" else None),
+        )
+        db.session.add(funcionario)
+        db.session.add(
+            FuncionariosLog(
+                metodo="CRIACAO",
+                matricula_funcionario=resolved_mat,
+                alterado_por=editor_name,
+                id_usuario_alteracao=editor_id,
+                detalhes=[],
+            )
+        )
+        created_rh = True
+    elif funcionario:
+        if resolved_nome and not funcionario.nome_completo:
+            funcionario.nome_completo = resolved_nome
+        if cargo:
+            funcionario.cargo = cargo
+        if supervisor is not None and supervisor != "":
+            funcionario.supervisor = supervisor
+        if coordenador is not None and coordenador != "":
+            funcionario.coordenador = coordenador
+        if celula is not None and celula != "":
+            funcionario.celula = celula
+        if equipe is not None and equipe != "":
+            funcionario.equipe = equipe
+        if canal is not None and canal != "":
+            funcionario.canal = canal
+        if horario_entrada:
+            parsed_e = parse_time_value(horario_entrada)
+            if parsed_e:
+                funcionario.horario_entrada = parsed_e
+        if horario_saida:
+            parsed_s = parse_time_value(horario_saida)
+            if parsed_s:
+                funcionario.horario_saida = parsed_s
+        if carga_horaria:
+            funcionario.carga_horaria = carga_horaria
+        if resolved_ramal:
+            funcionario.ramal = resolved_ramal
+            funcionario.login_xcally = resolved_ramal
+        if queues_csv is not None:
+            funcionario.queue = queues_csv
+
+    # 2. Localiza Usuarios se ainda nao passado
+    if not usuario and resolved_mat:
+        usuario = Usuarios.query.filter_by(matricula=resolved_mat).first()
+    if usuario and resolved_mat and not usuario.matricula:
+        conflict = Usuarios.query.filter(Usuarios.matricula == resolved_mat, Usuarios.id != usuario.id).first()
+        if not conflict:
+            usuario.matricula = resolved_mat
+
+    # 3. Vincula TelefoniaRamais (Asterisk WebRTC) se informado ramal
+    ramal_cfg = None
+    asterisk_changed = False
+    if resolved_ramal:
+        # Remove vinculo antigo de outros ramais do mesmo operador para manter 1:1 limpo
+        if usuario:
+            for old_r in TelefoniaRamais.query.filter(
+                TelefoniaRamais.usuario_id == usuario.id,
+                TelefoniaRamais.ramal != resolved_ramal,
+            ).all():
+                old_r.usuario_id = None
+                if resolved_mat and old_r.matricula == resolved_mat:
+                    old_r.matricula = None
+        if resolved_mat:
+            for old_r in TelefoniaRamais.query.filter(
+                TelefoniaRamais.matricula == resolved_mat,
+                TelefoniaRamais.ramal != resolved_ramal,
+            ).all():
+                old_r.matricula = None
+
+        ramal_cfg = TelefoniaRamais.query.filter_by(ramal=resolved_ramal).first()
+        effective_queues = (
+            queues_csv
+            if queues_csv is not None
+            else (
+                (ramal_cfg.queues if ramal_cfg else None)
+                or (funcionario.queue if funcionario else None)
+                or "atendimento_n1"
+            )
+        )
+        if not ramal_cfg:
+            ramal_cfg = TelefoniaRamais(
+                ramal=resolved_ramal,
+                sip_username=resolved_ramal,
+                sip_secret=os.getenv("ASTERISK_SIP_DEFAULT_SECRET", "AvlisSip2026!"),
+                display_name=resolved_nome or f"Ramal {resolved_ramal}",
+                webrtc_enabled=True,
+                matricula=resolved_mat,
+                usuario_id=usuario.id if usuario else None,
+                queues=effective_queues,
+                status_registro="offline",
+                ativo=True,
+            )
+            db.session.add(ramal_cfg)
+            asterisk_changed = True
+        else:
+            if resolved_nome:
+                ramal_cfg.display_name = resolved_nome
+            if resolved_mat:
+                ramal_cfg.matricula = resolved_mat
+            if usuario:
+                ramal_cfg.usuario_id = usuario.id
+            if queues_csv is not None:
+                ramal_cfg.queues = queues_csv
+            ramal_cfg.ativo = True
+            asterisk_changed = True
+
+        if funcionario:
+            funcionario.ramal = resolved_ramal
+            funcionario.login_xcally = resolved_ramal
+            if effective_queues and not funcionario.queue:
+                funcionario.queue = effective_queues
+
+    db.session.flush()
+    if asterisk_changed:
+        sync_asterisk_custom_configs(reload_ami=reload_ami)
+
+    return {
+        "usuario": usuario,
+        "funcionario": funcionario,
+        "ramal_cfg": ramal_cfg,
+        "ramal": ramal_cfg.ramal if ramal_cfg else (funcionario.ramal if funcionario else None),
+        "created_rh": created_rh,
+    }

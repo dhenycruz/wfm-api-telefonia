@@ -6,6 +6,7 @@ e inicializa filas e ramais WebRTC base da Fase 1.
 
 import os
 import sys
+from datetime import time
 
 from sqlalchemy import text
 from werkzeug.security import generate_password_hash
@@ -16,6 +17,7 @@ from database.connection import db
 from database.models import (
     FilasTelefonia,
     Funcionarios,
+    PermissaoPerfil,
     TelefoniaFilasConfig,
     TelefoniaPausasConfig,
     TelefoniaRamais,
@@ -130,6 +132,7 @@ def _ensure_postgres_compat_columns():
         "ALTER TABLE historico_login ADD COLUMN IF NOT EXISTS last_login_api TIMESTAMP;",
         "ALTER TABLE filas_telefonia ADD COLUMN IF NOT EXISTS servidor VARCHAR(50) NOT NULL DEFAULT 'PABX_PRINCIPAL';",
         "ALTER TABLE telefonia_filas_config ADD COLUMN IF NOT EXISTS ramal_acesso VARCHAR(20);",
+        "ALTER TABLE funcionarios ADD COLUMN IF NOT EXISTS ramal VARCHAR(20);",
     ]
     for stmt in statements:
         try:
@@ -223,6 +226,16 @@ def _seed_default_users():
             "perfil": "admin",
             "equipe_filtro": "TODAS",
             "matricula": "ADM002",
+            "legacy_logins": [],
+            "legacy_names": [],
+        },
+        {
+            "nome": "Camila Duarte",
+            "login": "camila.planejamento",
+            "senha": os.getenv("WFM_PLAN_DEFAULT_PASSWORD", "plan123456"),
+            "perfil": "planejamento_trafego",
+            "equipe_filtro": "TODAS",
+            "matricula": "PLF001",
             "legacy_logins": [],
             "legacy_names": [],
         },
@@ -328,12 +341,12 @@ def _seed_default_telephony():
 
     default_sip_secret = os.getenv("ASTERISK_SIP_DEFAULT_SECRET", "AvlisSip2026!")
     ramais_seed = [
-        ("1001", "Ana Paula Costa", "OP1001", "ana.costa", "atendimento_n1", "Atendimento N1"),
-        ("1002", "Bruno Henrique Lima", "OP1002", "bruno.lima", "atendimento_n1,suporte_n2", "Atendimento N1"),
-        ("1003", "Carla Mendes Souza", "OP1003", "carla.souza", "atendimento_n1", "Atendimento N1"),
-        ("1004", "Diego Ferreira Alves", "OP1004", "diego.alves", "suporte_n2,retencao", "Suporte Técnico N2"),
+        ("1001", "Ana Paula Costa", "OP1001", "ana.costa", "atendimento_n1", "Atendimento N1", time(8, 0), time(14, 20), "06:20"),
+        ("1002", "Bruno Henrique Lima", "OP1002", "bruno.lima", "atendimento_n1,suporte_n2", "Atendimento N1", time(8, 0), time(14, 20), "06:20"),
+        ("1003", "Carla Mendes Souza", "OP1003", "carla.souza", "atendimento_n1", "Atendimento N1", time(9, 0), time(15, 20), "06:20"),
+        ("1004", "Diego Ferreira Alves", "OP1004", "diego.alves", "suporte_n2,retencao", "Suporte Técnico N2", time(12, 0), time(18, 20), "06:20"),
     ]
-    for ramal, display_name, matricula, login_user, queues, celula in ramais_seed:
+    for ramal, display_name, matricula, login_user, queues, celula, ent_t, sai_t, carga_h in ramais_seed:
         user_obj = Usuarios.query.filter_by(login=login_user).first() if login_user else None
         existing_ramal = TelefoniaRamais.query.filter_by(ramal=ramal).first()
         if not existing_ramal:
@@ -371,12 +384,54 @@ def _seed_default_telephony():
                     coordenador="Rafael Monteiro",
                     equipe="Operação Telefonia",
                     celula=celula,
-                    canal="Voz WebRTC",
+                    canal="Receptivo",
+                    ramal=ramal,
+                    login_xcally=ramal,
+                    horario_entrada=ent_t,
+                    horario_saida=sai_t,
+                    carga_horaria=carga_h,
                     queue=queues,
                 )
             )
-        elif existing_func.nome_completo and existing_func.nome_completo.startswith("Operador WebRTC"):
-            existing_func.nome_completo = display_name
+        else:
+            if existing_func.nome_completo and existing_func.nome_completo.startswith("Operador WebRTC"):
+                existing_func.nome_completo = display_name
+            if not existing_func.ramal:
+                existing_func.ramal = ramal
+                existing_func.login_xcally = ramal
+            if not existing_func.canal or existing_func.canal == "Voz WebRTC":
+                existing_func.canal = "Receptivo"
+            if not existing_func.horario_entrada:
+                existing_func.horario_entrada = ent_t
+                existing_func.horario_saida = sai_t
+                existing_func.carga_horaria = carga_h
+            if not existing_func.queue:
+                existing_func.queue = queues
+
+    # Garante também Supervisores e Staff cadastrados no RH para filtros e estudos
+    leadership_rh = [
+        ("SUP001", "Mariana Ribeiro", "Supervisor de Atendimento", "Atendimento N1", "Operação Telefonia", "Receptivo", "Mariana Ribeiro", "Rafael Monteiro", time(8, 0), time(17, 48), "08:48"),
+        ("ADM001", "Rafael Monteiro", "Coordenador de Operações", "Gestão", "Staff / Gestão", "Gestão", None, "Rafael Monteiro", time(8, 0), time(17, 48), "08:48"),
+        ("PLF001", "Camila Duarte", "Analista de Planejamento WFM", "Planejamento & Tráfego", "Staff / Planejamento", "Gestão", None, "Rafael Monteiro", time(9, 0), time(18, 0), "09:00"),
+    ]
+    for mat, nome_comp, cargo_rh, celula_rh, eq_rh, canal_rh, sup_rh, coord_rh, ent_t, sai_t, carga_h in leadership_rh:
+        if not Funcionarios.query.filter_by(matricula=mat).first():
+            db.session.add(
+                Funcionarios(
+                    matricula=mat,
+                    nome_completo=nome_comp,
+                    status_atual="Ativo",
+                    cargo=cargo_rh,
+                    celula=celula_rh,
+                    equipe=eq_rh,
+                    canal=canal_rh,
+                    supervisor=sup_rh,
+                    coordenador=coord_rh,
+                    horario_entrada=ent_t,
+                    horario_saida=sai_t,
+                    carga_horaria=carga_h,
+                )
+            )
 
     for p in DEFAULT_PAUSES:
         if not TelefoniaPausasConfig.query.filter_by(codigo=p["codigo"]).first():
@@ -391,6 +446,16 @@ def _seed_default_telephony():
                     ativa=True,
                 )
             )
+
+    # Garante permissao de gestao de usuarios para Admin e Planejamento no backend
+    for prof, perm, sub in (
+        ("admin", "usuarios", "gerenciar"),
+        ("admin", "usuarios", "encerrar_sessoes"),
+        ("planejamento_trafego", "usuarios", "gerenciar"),
+        ("planejamento_trafego", "usuarios", "encerrar_sessoes"),
+    ):
+        if not PermissaoPerfil.query.filter_by(perfil=prof, permissao=perm, subpermissao=sub).first():
+            db.session.add(PermissaoPerfil(perfil=prof, permissao=perm, subpermissao=sub, permitido=True))
 
     db.session.commit()
     try:
