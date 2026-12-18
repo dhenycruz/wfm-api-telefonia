@@ -233,3 +233,6 @@ class AmiSyncClient:
 
     def hangup(self, channel: str, cause: int = 16) -> Dict[str, Any]:
         return self.send_action("Hangup", {"Channel": channel, "Cause": cause})
+
+    def command(self, cmd: str) -> Dict[str, Any]:
+        return self.send_action("Command", {"Command": cmd})

@@ -1450,6 +1450,7 @@ class TelefoniaFilasConfig(BaseModel):
     nome_exibicao = db.Column(db.String(120), nullable=False)
     descricao = db.Column(db.String(255))
     asterisk_queue = db.Column(db.String(80), unique=True, nullable=False, index=True)
+    ramal_acesso = db.Column(db.String(20), nullable=True)
     strategy = db.Column(db.String(50), default='rrmemory')
     timeout = db.Column(db.Integer, default=20)
     service_level_seconds = db.Column(db.Integer, default=20)
@@ -1465,6 +1466,7 @@ class TelefoniaFilasConfig(BaseModel):
             "nome_exibicao": self.nome_exibicao,
             "descricao": self.descricao or self.nome_exibicao,
             "asterisk_queue": self.asterisk_queue,
+            "ramal_acesso": self.ramal_acesso,
             "strategy": self.strategy,
             "timeout": self.timeout,
             "service_level_seconds": self.service_level_seconds,
@@ -1514,6 +1516,35 @@ class TelefoniaRamais(BaseModel):
         if include_secret:
             data["sip_secret"] = self.sip_secret
         return data
+
+
+class TelefoniaPausasConfig(BaseModel):
+    __tablename__ = 'telefonia_pausas_config'
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    codigo = db.Column(db.String(60), unique=True, nullable=False, index=True)
+    nome = db.Column(db.String(100), nullable=False)
+    descricao = db.Column(db.String(255))
+    tempo_maximo_seg = db.Column(db.Integer, nullable=True)
+    produtiva = db.Column(db.Boolean, default=False, nullable=False)
+    ativa = db.Column(db.Boolean, default=True, nullable=False)
+    ordem = db.Column(db.Integer, default=0, nullable=False)
+    criado_em = db.Column(db.DateTime(timezone=True), server_default=func.now())
+    atualizado_em = db.Column(db.DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "codigo": self.codigo,
+            "nome": self.nome,
+            "descricao": self.descricao or self.nome,
+            "tempo_maximo_seg": self.tempo_maximo_seg,
+            "produtiva": bool(self.produtiva),
+            "ativa": bool(self.ativa),
+            "ordem": int(self.ordem or 0),
+            "criado_em": self.criado_em.isoformat() if self.criado_em else None,
+            "atualizado_em": self.atualizado_em.isoformat() if self.atualizado_em else None,
+        }
 
 
 class TelefoniaCurvasIntraday(RealtimeCurvaBase):

@@ -10,17 +10,29 @@ from flask import Blueprint, g, jsonify, request
 
 from config import Config
 from database.connection import db
-from database.models import FilasTelefonia, TelefoniaFilasConfig, TelefoniaRamais
+from database.models import (
+    FilasTelefonia,
+    Funcionarios,
+    TelefoniaFilasConfig,
+    TelefoniaPausasConfig,
+    TelefoniaRamais,
+    Usuarios,
+)
 from services.ami_client import AmiError
 from services.auth_middleware import require_profiles
 from services.telephony_service import (
     check_system_health,
     get_live_active_calls,
     get_live_agents_payload,
+    get_live_pauses,
     get_live_queues,
+    get_next_queue_extension,
     get_station_payload,
+    get_team_extensions_summary,
     open_ami_client,
     resolve_user_extension,
+    sync_asterisk_custom_configs,
+    update_agent_redis_optimistic,
 )
 
 telefonia_bp = Blueprint("telefonia_bp", __name__)
@@ -42,32 +54,36 @@ def telefonia_health():
 @telefonia_bp.route("/telefonia/filas", methods=["GET"])
 def listar_filas_telefonia():
     servidor = request.args.get("servidor")
-    return jsonify(get_live_queues(servidor=servidor)), 200
+    include_inactive = request.args.get("include_inactive") in ("1", "true", "True")
+    return jsonify(get_live_queues(servidor=servidor, include_inactive=include_inactive)), 200
 
 
 @telefonia_bp.route("/telefonia/filas", methods=["POST"])
 @require_profiles("admin", "administrador", "planejamento_trafego")
 def cadastrar_fila_telefonia():
     data = request.get_json(silent=True) or {}
-    codigo = (data.get("codigo") or "").strip().lower()
+    codigo = (data.get("codigo") or "").strip().lower().replace(" ", "_")
     nome = (data.get("nome_exibicao") or data.get("name") or "").strip()
-    asterisk_queue = (data.get("asterisk_queue") or codigo).strip()
+    asterisk_queue = (data.get("asterisk_queue") or codigo).strip().lower().replace(" ", "_")
     if not codigo or not nome:
         return jsonify({"erro": "Campos 'codigo' e 'nome_exibicao' são obrigatórios."}), 400
 
     if TelefoniaFilasConfig.query.filter_by(codigo=codigo).first():
         return jsonify({"erro": f"Fila '{codigo}' já existe."}), 409
 
+    ramal_acesso = str(data.get("ramal_acesso") or "").strip() or get_next_queue_extension()
+
     cfg = TelefoniaFilasConfig(
         codigo=codigo,
         nome_exibicao=nome,
         descricao=data.get("descricao") or nome,
         asterisk_queue=asterisk_queue,
+        ramal_acesso=ramal_acesso,
         strategy=data.get("strategy") or "rrmemory",
         timeout=int(data.get("timeout") or 20),
         service_level_seconds=int(data.get("service_level_seconds") or 20),
         canal=data.get("canal") or "voz",
-        ativo=True,
+        ativo=bool(data.get("ativo", True)),
     )
     db.session.add(cfg)
     db.session.flush()
@@ -94,7 +110,137 @@ def cadastrar_fila_telefonia():
     )
     db.session.add(fila_rt)
     db.session.commit()
-    return jsonify(cfg.to_dict()), 201
+    sync_result = sync_asterisk_custom_configs(reload_ami=True)
+    payload = cfg.to_dict()
+    payload["asterisk_sync"] = sync_result
+    return jsonify(payload), 201
+
+
+@telefonia_bp.route("/telefonia/filas/<int:fila_id>", methods=["PUT", "PATCH"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def atualizar_fila_telefonia(fila_id: int):
+    cfg = TelefoniaFilasConfig.query.get(fila_id)
+    if not cfg:
+        return jsonify({"erro": "Fila não encontrada."}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "nome_exibicao" in data or "name" in data:
+        novo_nome = (data.get("nome_exibicao") or data.get("name") or "").strip()
+        if novo_nome:
+            cfg.nome_exibicao = novo_nome
+    if "descricao" in data:
+        cfg.descricao = (data.get("descricao") or "").strip() or cfg.nome_exibicao
+    if "ramal_acesso" in data:
+        cfg.ramal_acesso = str(data.get("ramal_acesso") or "").strip() or None
+    if "strategy" in data and data["strategy"]:
+        cfg.strategy = str(data["strategy"]).strip()
+    if "timeout" in data and data["timeout"] is not None:
+        cfg.timeout = int(data["timeout"])
+    if "service_level_seconds" in data and data["service_level_seconds"] is not None:
+        cfg.service_level_seconds = int(data["service_level_seconds"])
+    if "ativo" in data:
+        cfg.ativo = bool(data["ativo"])
+
+    db.session.commit()
+    sync_asterisk_custom_configs(reload_ami=True)
+    return jsonify(cfg.to_dict()), 200
+
+
+@telefonia_bp.route("/telefonia/filas/<int:fila_id>", methods=["DELETE"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def desativar_fila_telefonia(fila_id: int):
+    cfg = TelefoniaFilasConfig.query.get(fila_id)
+    if not cfg:
+        return jsonify({"erro": "Fila não encontrada."}), 404
+    cfg.ativo = False
+    db.session.commit()
+    sync_asterisk_custom_configs(reload_ami=True)
+    return jsonify({"mensagem": "Fila desativada.", "id": fila_id}), 200
+
+
+@telefonia_bp.route("/telefonia/pausas", methods=["GET"])
+def listar_pausas_telefonia():
+    include_inactive = _is_manager() and request.args.get("include_inactive") in ("1", "true", "True")
+    return jsonify(get_live_pauses(include_inactive=include_inactive)), 200
+
+
+@telefonia_bp.route("/telefonia/pausas", methods=["POST"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def cadastrar_pausa_telefonia():
+    data = request.get_json(silent=True) or {}
+    nome = (data.get("nome") or "").strip()
+    codigo = (data.get("codigo") or nome).strip().lower().replace(" ", "_")
+    codigo = "".join(ch for ch in codigo if ch.isalnum() or ch in ("_", "-"))
+    if not nome or not codigo:
+        return jsonify({"erro": "Campo 'nome' é obrigatório."}), 400
+    if TelefoniaPausasConfig.query.filter_by(codigo=codigo).first():
+        return jsonify({"erro": f"Pausa com código '{codigo}' já existe."}), 409
+
+    tempo_max = data.get("tempo_maximo_seg")
+    pausa = TelefoniaPausasConfig(
+        codigo=codigo,
+        nome=nome,
+        descricao=(data.get("descricao") or nome).strip(),
+        tempo_maximo_seg=int(tempo_max) if tempo_max not in (None, "") else None,
+        produtiva=bool(data.get("produtiva", False)),
+        ativa=bool(data.get("ativa", True)),
+        ordem=int(data.get("ordem") or 0),
+    )
+    db.session.add(pausa)
+    db.session.commit()
+    return jsonify(pausa.to_dict()), 201
+
+
+@telefonia_bp.route("/telefonia/pausas/<int:pausa_id>", methods=["PUT", "PATCH"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def atualizar_pausa_telefonia(pausa_id: int):
+    pausa = TelefoniaPausasConfig.query.get(pausa_id)
+    if not pausa:
+        return jsonify({"erro": "Pausa não encontrada."}), 404
+    data = request.get_json(silent=True) or {}
+    if "nome" in data and str(data["nome"]).strip():
+        pausa.nome = str(data["nome"]).strip()
+    if "descricao" in data:
+        pausa.descricao = (data.get("descricao") or "").strip() or pausa.nome
+    if "tempo_maximo_seg" in data:
+        val = data.get("tempo_maximo_seg")
+        pausa.tempo_maximo_seg = int(val) if val not in (None, "") else None
+    if "produtiva" in data:
+        pausa.produtiva = bool(data["produtiva"])
+    if "ativa" in data:
+        pausa.ativa = bool(data["ativa"])
+    if "ordem" in data and data["ordem"] is not None:
+        pausa.ordem = int(data["ordem"])
+    db.session.commit()
+    return jsonify(pausa.to_dict()), 200
+
+
+@telefonia_bp.route("/telefonia/pausas/<int:pausa_id>", methods=["DELETE"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def remover_pausa_telefonia(pausa_id: int):
+    pausa = TelefoniaPausasConfig.query.get(pausa_id)
+    if not pausa:
+        return jsonify({"erro": "Pausa não encontrada."}), 404
+    pausa.ativa = False
+    db.session.commit()
+    return jsonify({"mensagem": "Pausa desativada.", "id": pausa_id}), 200
+
+
+@telefonia_bp.route("/telefonia/usuarios-opcoes", methods=["GET"])
+@require_profiles("admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
+def listar_usuarios_telefonia():
+    users = Usuarios.query.filter_by(ativo=True).order_by(Usuarios.nome).all()
+    return jsonify([
+        {
+            "id": u.id,
+            "nome": u.nome,
+            "login": u.login,
+            "perfil": u.perfil,
+            "matricula": u.matricula,
+            "equipe_filtro": u.equipe_filtro,
+        }
+        for u in users
+    ]), 200
 
 
 @telefonia_bp.route("/telefonia/agentes", methods=["GET"])
@@ -112,7 +258,59 @@ def listar_chamadas_ativas():
 @require_profiles("admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
 def listar_ramais():
     ramais = TelefoniaRamais.query.order_by(TelefoniaRamais.ramal).all()
-    return jsonify([r.to_dict(include_secret=False) for r in ramais]), 200
+    users_by_id = {u.id: u for u in Usuarios.query.all()}
+    result = []
+    for r in ramais:
+        item = r.to_dict(include_secret=False)
+        u = users_by_id.get(r.usuario_id) if r.usuario_id else None
+        item["usuario_nome"] = u.nome if u else None
+        item["usuario_login"] = u.login if u else None
+        result.append(item)
+    return jsonify(result), 200
+
+
+@telefonia_bp.route("/telefonia/ramais/<int:ramal_id>", methods=["PUT", "PATCH"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def atualizar_ramal(ramal_id: int):
+    ramal_cfg = TelefoniaRamais.query.get(ramal_id)
+    if not ramal_cfg:
+        return jsonify({"erro": "Ramal não encontrado."}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "display_name" in data:
+        ramal_cfg.display_name = data["display_name"]
+    if "sip_secret" in data and data["sip_secret"]:
+        ramal_cfg.sip_secret = str(data["sip_secret"])
+    if "matricula" in data:
+        ramal_cfg.matricula = data["matricula"] or None
+    if "usuario_id" in data:
+        ramal_cfg.usuario_id = int(data["usuario_id"]) if data["usuario_id"] not in (None, "") else None
+    if "queues" in data:
+        q_val = data.get("queues")
+        if isinstance(q_val, list):
+            ramal_cfg.queues = ",".join(str(q).strip() for q in q_val if str(q).strip())
+        else:
+            ramal_cfg.queues = str(q_val or "")
+    if "webrtc_enabled" in data:
+        ramal_cfg.webrtc_enabled = bool(data["webrtc_enabled"])
+    if "ativo" in data:
+        ramal_cfg.ativo = bool(data["ativo"])
+
+    db.session.commit()
+    sync_asterisk_custom_configs(reload_ami=True)
+    return jsonify(ramal_cfg.to_dict(include_secret=False)), 200
+
+
+@telefonia_bp.route("/telefonia/ramais/<int:ramal_id>", methods=["DELETE"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def desativar_ramal(ramal_id: int):
+    ramal_cfg = TelefoniaRamais.query.get(ramal_id)
+    if not ramal_cfg:
+        return jsonify({"erro": "Ramal não encontrado."}), 404
+    ramal_cfg.ativo = False
+    db.session.commit()
+    sync_asterisk_custom_configs(reload_ami=True)
+    return jsonify({"mensagem": "Ramal desativado.", "id": ramal_id}), 200
 
 
 @telefonia_bp.route("/telefonia/ramais", methods=["POST"])
@@ -144,6 +342,7 @@ def criar_ou_atualizar_ramal():
         if "ativo" in data:
             existing.ativo = bool(data["ativo"])
         db.session.commit()
+        sync_asterisk_custom_configs(reload_ami=True)
         return jsonify(existing.to_dict(include_secret=False)), 200
 
     novo = TelefoniaRamais(
@@ -159,6 +358,7 @@ def criar_ou_atualizar_ramal():
     )
     db.session.add(novo)
     db.session.commit()
+    sync_asterisk_custom_configs(reload_ami=True)
     return jsonify(novo.to_dict(include_secret=False)), 201
 
 
@@ -174,21 +374,25 @@ def obter_estacao_operador():
 
 @telefonia_bp.route("/telefonia/operador/login", methods=["POST"])
 def operador_entrar_filas():
+    if not _is_manager():
+        return jsonify({"erro": "Somente o supervisor pode colocar ou alterar filas do operador."}), 403
+
     data = request.get_json(silent=True) or {}
-    ramal_override = data.get("ramal") if _is_manager() else None
+    ramal_override = data.get("ramal")
     ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_override)
     if not ramal_cfg:
         return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
 
     queues = data.get("queues") or [q.strip() for q in (ramal_cfg.queues or "atendimento_n1").split(",") if q.strip()]
     interface = f"PJSIP/{ramal_cfg.ramal}"
-    member_name = getattr(g.usuario, "nome", None) or ramal_cfg.display_name or ramal_cfg.ramal
+    member_name = ramal_cfg.display_name or ramal_cfg.ramal
 
     try:
         with open_ami_client() as ami:
             responses = {}
             for q in queues:
                 responses[q] = ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=False)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", active_queues=queues)
         return jsonify({"mensagem": "Operador logado nas filas.", "ramal": ramal_cfg.ramal, "queues": queues, "ami": responses}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -196,8 +400,11 @@ def operador_entrar_filas():
 
 @telefonia_bp.route("/telefonia/operador/logout", methods=["POST"])
 def operador_sair_filas():
+    if not _is_manager():
+        return jsonify({"erro": "Somente o supervisor pode retirar operadores da fila."}), 403
+
     data = request.get_json(silent=True) or {}
-    ramal_override = data.get("ramal") if _is_manager() else None
+    ramal_override = data.get("ramal")
     ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_override)
     if not ramal_cfg:
         return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
@@ -210,6 +417,7 @@ def operador_sair_filas():
             responses = {}
             for q in queues:
                 responses[q] = ami.queue_remove(queue=q, interface=interface)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[])
         return jsonify({"mensagem": "Operador deslogado das filas.", "ramal": ramal_cfg.ramal, "queues": queues, "ami": responses}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -230,6 +438,7 @@ def operador_pausar():
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=True, reason=motivo, queue=queue)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo)
         return jsonify({"mensagem": "Pausa acionada.", "ramal": ramal_cfg.ramal, "motivo": motivo, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -249,6 +458,7 @@ def operador_despausar():
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=False, reason="Disponível", queue=queue)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle")
         return jsonify({"mensagem": "Operador disponível.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -292,3 +502,149 @@ def operador_desligar():
         return jsonify({"mensagem": "Chamada encerrada.", "channel": channel, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao encerrar canal na AMI: {exc}"}), 503
+
+
+@telefonia_bp.route("/telefonia/supervisor/operadores", methods=["GET"])
+@require_profiles("supervisor", "coordenacao", "gerencial", "admin", "administrador", "planejamento_trafego")
+def supervisor_listar_operadores():
+    return jsonify(get_team_extensions_summary()), 200
+
+
+@telefonia_bp.route("/telefonia/supervisor/operadores/<ramal>/queues", methods=["PUT", "POST"])
+@require_profiles("supervisor", "coordenacao", "gerencial", "admin", "administrador", "planejamento_trafego")
+def supervisor_definir_filas_operador(ramal: str):
+    ramal_cfg = TelefoniaRamais.query.filter_by(ramal=str(ramal).strip(), ativo=True).first()
+    if not ramal_cfg:
+        return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
+
+    data = request.get_json(silent=True) or {}
+    raw_queues = data.get("queues")
+    if not isinstance(raw_queues, list):
+        return jsonify({"erro": "Campo 'queues' deve ser uma lista de códigos de fila."}), 400
+
+    clean_queues = [str(q).strip() for q in raw_queues if str(q).strip()]
+    prev_queues = [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+    ramal_cfg.queues = ",".join(clean_queues)
+
+    if ramal_cfg.matricula:
+        func = Funcionarios.query.filter_by(matricula=str(ramal_cfg.matricula).strip()).first()
+        if func:
+            func.queue = ", ".join(clean_queues)
+    db.session.commit()
+
+    aplicar_agora = bool(data.get("aplicar_agora", False))
+    ami_result: Dict[str, Any] = {}
+    if aplicar_agora:
+        interface = f"PJSIP/{ramal_cfg.ramal}"
+        member_name = ramal_cfg.display_name or ramal_cfg.ramal
+        try:
+            with open_ami_client() as ami:
+                for q in prev_queues:
+                    if q not in clean_queues:
+                        ami_result[f"remove:{q}"] = ami.queue_remove(queue=q, interface=interface)
+                for q in clean_queues:
+                    ami_result[f"add:{q}"] = ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=False)
+            update_agent_redis_optimistic(
+                ramal_cfg.ramal,
+                online=bool(clean_queues),
+                global_status="idle" if clean_queues else "offline",
+                active_queues=clean_queues,
+            )
+        except (AmiError, OSError) as exc:
+            return jsonify({"erro": f"Filas salvas no banco, mas houve erro ao aplicar no Asterisk: {exc}"}), 503
+
+    return jsonify(
+        {
+            "mensagem": "Filas do operador atualizadas.",
+            "ramal": ramal_cfg.ramal,
+            "queues": clean_queues,
+            "ami": ami_result,
+        }
+    ), 200
+
+
+@telefonia_bp.route("/telefonia/supervisor/operadores/<ramal>/entrar-fila", methods=["POST"])
+@require_profiles("supervisor", "coordenacao", "gerencial", "admin", "administrador", "planejamento_trafego")
+def supervisor_colocar_operador_fila(ramal: str):
+    ramal_cfg = TelefoniaRamais.query.filter_by(ramal=str(ramal).strip(), ativo=True).first()
+    if not ramal_cfg:
+        return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
+
+    data = request.get_json(silent=True) or {}
+    queues = data.get("queues") or [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+    if not queues:
+        return jsonify({"erro": "Operador não possui nenhuma fila vinculada."}), 400
+
+    interface = f"PJSIP/{ramal_cfg.ramal}"
+    member_name = ramal_cfg.display_name or ramal_cfg.ramal
+    try:
+        with open_ami_client() as ami:
+            responses = {
+                q: ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=False)
+                for q in queues
+            }
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", active_queues=queues)
+        return jsonify({"mensagem": "Operador colocado nas filas.", "ramal": ramal_cfg.ramal, "queues": queues, "ami": responses}), 200
+    except (AmiError, OSError) as exc:
+        return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
+
+
+@telefonia_bp.route("/telefonia/supervisor/operadores/<ramal>/sair-fila", methods=["POST"])
+@require_profiles("supervisor", "coordenacao", "gerencial", "admin", "administrador", "planejamento_trafego")
+def supervisor_retirar_operador_fila(ramal: str):
+    ramal_cfg = TelefoniaRamais.query.filter_by(ramal=str(ramal).strip(), ativo=True).first()
+    if not ramal_cfg:
+        return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
+
+    data = request.get_json(silent=True) or {}
+    all_queues = [c.asterisk_queue for c in TelefoniaFilasConfig.query.all()]
+    queues = data.get("queues") or list(
+        dict.fromkeys([*(q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()), *all_queues])
+    )
+    interface = f"PJSIP/{ramal_cfg.ramal}"
+    try:
+        with open_ami_client() as ami:
+            responses = {q: ami.queue_remove(queue=q, interface=interface) for q in queues}
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[])
+        return jsonify({"mensagem": "Operador retirado das filas.", "ramal": ramal_cfg.ramal, "ami": responses}), 200
+    except (AmiError, OSError) as exc:
+        return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
+
+
+@telefonia_bp.route("/telefonia/supervisor/operadores/<ramal>/pausa", methods=["POST"])
+@require_profiles("supervisor", "coordenacao", "gerencial", "admin", "administrador", "planejamento_trafego")
+def supervisor_pausar_operador(ramal: str):
+    ramal_cfg = TelefoniaRamais.query.filter_by(ramal=str(ramal).strip(), ativo=True).first()
+    if not ramal_cfg:
+        return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
+
+    data = request.get_json(silent=True) or {}
+    motivo = (data.get("motivo") or "Pausa Supervisão").strip()
+    queue = data.get("queue")
+    interface = f"PJSIP/{ramal_cfg.ramal}"
+    try:
+        with open_ami_client() as ami:
+            resp = ami.queue_pause(interface=interface, paused=True, reason=motivo, queue=queue)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo)
+        return jsonify({"mensagem": "Pausa aplicada ao operador.", "ramal": ramal_cfg.ramal, "motivo": motivo, "ami": resp}), 200
+    except (AmiError, OSError) as exc:
+        return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
+
+
+@telefonia_bp.route("/telefonia/supervisor/operadores/<ramal>/despausar", methods=["POST"])
+@require_profiles("supervisor", "coordenacao", "gerencial", "admin", "administrador", "planejamento_trafego")
+def supervisor_despausar_operador(ramal: str):
+    ramal_cfg = TelefoniaRamais.query.filter_by(ramal=str(ramal).strip(), ativo=True).first()
+    if not ramal_cfg:
+        return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
+
+    data = request.get_json(silent=True) or {}
+    queue = data.get("queue")
+    interface = f"PJSIP/{ramal_cfg.ramal}"
+    try:
+        with open_ami_client() as ami:
+            resp = ami.queue_pause(interface=interface, paused=False, reason="Disponível", queue=queue)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle")
+        return jsonify({"mensagem": "Operador liberado para atendimento.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
+    except (AmiError, OSError) as exc:
+        return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503

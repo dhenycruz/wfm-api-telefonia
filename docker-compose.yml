@@ -74,6 +74,7 @@ services:
       ASTERISK_SIP_DOMAIN: ${ASTERISK_SIP_DOMAIN:-localhost}
     volumes:
       - asterisk_recordings:/var/spool/asterisk/monitor
+      - asterisk_custom_config:/etc/asterisk/custom
     healthcheck:
       test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1 || exit 1"]
       interval: 15s
@@ -117,11 +118,13 @@ services:
       ASTERISK_AMI_PORT: ${ASTERISK_AMI_PORT:-5038}
       ASTERISK_AMI_USER: ${ASTERISK_AMI_USER:-wfm_ami}
       ASTERISK_AMI_SECRET: ${ASTERISK_AMI_SECRET:-troque_esta_senha_ami}
+      ASTERISK_CUSTOM_DIR: /etc/asterisk/custom
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./:/app
       - wfm_telefonia_data:/app/data
+      - asterisk_custom_config:/etc/asterisk/custom
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:${WFM_API_PORT:-5002}/health || exit 1"]
       interval: 20s
@@ -169,9 +172,16 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./:/app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, redis; r = redis.from_url(os.getenv('WFM_REDIS_URL', 'redis://redis:6379/0')); assert r.get('wfm:telephony:ami_heartbeat')"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
 volumes:
   postgres_telefonia_data:
   redis_telefonia_data:
   asterisk_recordings:
+  asterisk_custom_config:
   wfm_telefonia_data:

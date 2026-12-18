@@ -23,7 +23,7 @@ else
     export ASTERISK_NAT_BLOCK="; NAT externo desativado para testes em LAN/Tailscale"
 fi
 
-mkdir -p /var/run/asterisk /etc/asterisk/keys /var/spool/asterisk/monitor /var/log/asterisk
+mkdir -p /var/run/asterisk /etc/asterisk/keys /etc/asterisk/custom /var/spool/asterisk/monitor /var/log/asterisk
 
 # Gera certificados DTLS autoassinados caso não existam (exigido pelo WebRTC)
 if [ ! -f /etc/asterisk/keys/asterisk.crt ] || [ ! -f /etc/asterisk/keys/asterisk.key ]; then
@@ -46,8 +46,11 @@ done
 cp /etc/asterisk/templates/queues.conf.tmpl /etc/asterisk/queues.conf
 cp /etc/asterisk/templates/extensions.conf.tmpl /etc/asterisk/extensions.conf
 
-# Arquivos customizáveis opcionais (evita erro de #tryinclude)
-touch /etc/asterisk/pjsip_custom.conf /etc/asterisk/queues_custom.conf /etc/asterisk/extensions_custom.conf
+# Arquivos customizáveis opcionais compartilhados via volume com a wfm-api
+touch /etc/asterisk/custom/pjsip_custom.conf /etc/asterisk/custom/queues_custom.conf /etc/asterisk/custom/extensions_custom.conf
+ln -sf /etc/asterisk/custom/pjsip_custom.conf /etc/asterisk/pjsip_custom.conf
+ln -sf /etc/asterisk/custom/queues_custom.conf /etc/asterisk/queues_custom.conf
+ln -sf /etc/asterisk/custom/extensions_custom.conf /etc/asterisk/extensions_custom.conf
 
 chown -R asterisk:asterisk /var/run/asterisk /etc/asterisk /var/spool/asterisk /var/log/asterisk /var/lib/asterisk
 chmod 600 /etc/asterisk/keys/asterisk.key /etc/asterisk/keys/asterisk.pem

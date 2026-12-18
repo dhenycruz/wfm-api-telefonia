@@ -25,6 +25,8 @@ from database.models import (
     HistoricoEstadosTimeline,
     HistoricoLogin,
     TelefoniaCurvasIntraday,
+    TelefoniaFilasConfig,
+    TelefoniaPausasConfig,
     TelefoniaRamais,
     Usuarios,
 )
@@ -337,16 +339,111 @@ class TestTelephonyPhase1(unittest.TestCase):
         fake_ami.queue_remove.return_value = {"Response": "Success"}
 
         with patch("routes.telefonia_routes.open_ami_client", return_value=fake_ami):
-            self.assertEqual(self.client.post("/api/telefonia/operador/login", json={}, headers=headers).status_code, 200)
+            # Operador NAO pode entrar/sair da fila sozinho
+            self.assertEqual(self.client.post("/api/telefonia/operador/login", json={}, headers=headers).status_code, 403)
+            self.assertEqual(self.client.post("/api/telefonia/operador/logout", json={}, headers=headers).status_code, 403)
+            # Operador pode pausar, retornar e discar
             self.assertEqual(self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Lanche"}, headers=headers).status_code, 200)
             self.assertEqual(self.client.post("/api/telefonia/operador/despausar", json={}, headers=headers).status_code, 200)
             self.assertEqual(self.client.post("/api/telefonia/operador/discar", json={"destino": "*43"}, headers=headers).status_code, 200)
-            self.assertEqual(self.client.post("/api/telefonia/operador/logout", json={}, headers=headers).status_code, 200)
 
-        fake_ami.queue_add.assert_called_once()
         fake_ami.queue_pause.assert_any_call(interface="PJSIP/1001", paused=True, reason="Lanche", queue=None)
         fake_ami.originate.assert_called_once()
-        fake_ami.queue_remove.assert_called_once()
+
+    def test_admin_pauses_queues_sync_and_supervisor_controls(self):
+        import tempfile
+
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_headers = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        resp_sup = self.client.post(
+            "/api/login",
+            json={"login": "supervisor", "senha": os.getenv("WFM_SUP_DEFAULT_PASSWORD", "sup123456")},
+        )
+        self.assertEqual(resp_sup.status_code, 200)
+        sup_headers = {"Authorization": f"Bearer {resp_sup.get_json()['token']}"}
+
+        # Admin: pausas seedadas + CRUD de pausa
+        pauses_list = self.client.get("/api/telefonia/pausas", headers=admin_headers)
+        self.assertEqual(pauses_list.status_code, 200)
+        self.assertGreaterEqual(len(pauses_list.get_json()), 6)
+
+        created_pause = self.client.post(
+            "/api/telefonia/pausas",
+            json={"nome": "Café Rápido", "tempo_maximo_seg": 300, "produtiva": False},
+            headers=admin_headers,
+        )
+        self.assertEqual(created_pause.status_code, 201)
+        pause_id = created_pause.get_json()["id"]
+        self.assertEqual(
+            self.client.put(f"/api/telefonia/pausas/{pause_id}", json={"tempo_maximo_seg": 420}, headers=admin_headers).status_code,
+            200,
+        )
+
+        # Admin: criar nova fila gera ramal 6005 e grava arquivos customizados do Asterisk
+        fake_ami = MagicMock()
+        fake_ami.__enter__.return_value = fake_ami
+        fake_ami.__exit__.return_value = None
+        fake_ami.command.return_value = {"Response": "Success"}
+        fake_ami.queue_add.return_value = {"Response": "Success"}
+        fake_ami.queue_remove.return_value = {"Response": "Success"}
+        fake_ami.queue_pause.return_value = {"Response": "Success"}
+
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(
+            os.environ, {"ASTERISK_CUSTOM_DIR": tmp_dir}
+        ), patch("services.telephony_service.open_ami_client", return_value=fake_ami), patch(
+            "routes.telefonia_routes.open_ami_client", return_value=fake_ami
+        ):
+            created_fila = self.client.post(
+                "/api/telefonia/filas",
+                json={"codigo": "vip_atendimento", "nome_exibicao": "Atendimento VIP", "strategy": "rrmemory"},
+                headers=admin_headers,
+            )
+            self.assertEqual(created_fila.status_code, 201)
+            fila_json = created_fila.get_json()
+            self.assertEqual(fila_json["ramal_acesso"], "6005")
+            queues_conf = Path(tmp_dir, "queues_custom.conf").read_text(encoding="utf-8")
+            ext_conf = Path(tmp_dir, "extensions_custom.conf").read_text(encoding="utf-8")
+            self.assertIn("[vip_atendimento](queue-base)", queues_conf)
+            self.assertIn("exten => 6005,1,", ext_conf)
+
+            # Supervisor: vincula fila, coloca e remove operador da fila
+            resp_team = self.client.get("/api/telefonia/supervisor/operadores", headers=sup_headers)
+            self.assertEqual(resp_team.status_code, 200)
+            self.assertGreaterEqual(len(resp_team.get_json()), 2)
+
+            resp_assign = self.client.put(
+                "/api/telefonia/supervisor/operadores/1001/queues",
+                json={"queues": ["atendimento_n1", "vip_atendimento"], "aplicar_agora": True},
+                headers=sup_headers,
+            )
+            self.assertEqual(resp_assign.status_code, 200)
+            self.assertEqual(
+                self.client.post("/api/telefonia/supervisor/operadores/1001/entrar-fila", json={}, headers=sup_headers).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/telefonia/supervisor/operadores/1001/pausa",
+                    json={"motivo": "Café Rápido"},
+                    headers=sup_headers,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post("/api/telefonia/supervisor/operadores/1001/sair-fila", json={}, headers=sup_headers).status_code,
+                200,
+            )
+
+        # Supervisor nao consegue cadastrar fila ou pausa (restrito a admin/planejamento/dev)
+        self.assertEqual(
+            self.client.post("/api/telefonia/pausas", json={"nome": "Indevida"}, headers=sup_headers).status_code,
+            403,
+        )
 
 
 if __name__ == "__main__":

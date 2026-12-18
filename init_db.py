@@ -16,9 +16,62 @@ from database.connection import db
 from database.models import (
     FilasTelefonia,
     TelefoniaFilasConfig,
+    TelefoniaPausasConfig,
     TelefoniaRamais,
     Usuarios,
 )
+
+
+DEFAULT_PAUSES = [
+    {
+        "codigo": "nr17",
+        "nome": "NR-17 (10 min)",
+        "descricao": "Descanso regulamentar NR-17",
+        "tempo_maximo_seg": 600,
+        "produtiva": False,
+        "ordem": 1,
+    },
+    {
+        "codigo": "banheiro",
+        "nome": "Banheiro",
+        "descricao": "Pausa fisiológica",
+        "tempo_maximo_seg": 300,
+        "produtiva": False,
+        "ordem": 2,
+    },
+    {
+        "codigo": "lanche",
+        "nome": "Lanche / Refeição",
+        "descricao": "Intervalo para refeição",
+        "tempo_maximo_seg": 1200,
+        "produtiva": False,
+        "ordem": 3,
+    },
+    {
+        "codigo": "feedback",
+        "nome": "Feedback / 1:1",
+        "descricao": "Alinhamento com supervisão",
+        "tempo_maximo_seg": 900,
+        "produtiva": True,
+        "ordem": 4,
+    },
+    {
+        "codigo": "treinamento",
+        "nome": "Treinamento",
+        "descricao": "Reciclagem ou capacitação",
+        "tempo_maximo_seg": 1800,
+        "produtiva": True,
+        "ordem": 5,
+    },
+    {
+        "codigo": "suporte",
+        "nome": "Suporte Técnico / Sistema",
+        "descricao": "Indisponibilidade de ferramenta",
+        "tempo_maximo_seg": 600,
+        "produtiva": True,
+        "ordem": 6,
+    },
+]
 
 
 DEFAULT_QUEUES = [
@@ -28,6 +81,7 @@ DEFAULT_QUEUES = [
         "nome_exibicao": "Atendimento N1",
         "descricao": "Fila principal de atendimento receptivo N1",
         "asterisk_queue": "atendimento_n1",
+        "ramal_acesso": "6001",
         "strategy": "rrmemory",
         "timeout": 20,
     },
@@ -37,6 +91,7 @@ DEFAULT_QUEUES = [
         "nome_exibicao": "Suporte Técnico N2",
         "descricao": "Fila de suporte técnico avançado",
         "asterisk_queue": "suporte_n2",
+        "ramal_acesso": "6002",
         "strategy": "leastrecent",
         "timeout": 25,
     },
@@ -46,6 +101,7 @@ DEFAULT_QUEUES = [
         "nome_exibicao": "Retenção & Fidelização",
         "descricao": "Fila de retenção e relacionamento",
         "asterisk_queue": "retencao",
+        "ramal_acesso": "6003",
         "strategy": "rrmemory",
         "timeout": 20,
     },
@@ -55,6 +111,7 @@ DEFAULT_QUEUES = [
         "nome_exibicao": "Comercial & Expansão",
         "descricao": "Fila comercial e vendas",
         "asterisk_queue": "comercial",
+        "ramal_acesso": "6004",
         "strategy": "rrmemory",
         "timeout": 20,
     },
@@ -71,6 +128,7 @@ def _ensure_postgres_compat_columns():
     statements = [
         "ALTER TABLE historico_login ADD COLUMN IF NOT EXISTS last_login_api TIMESTAMP;",
         "ALTER TABLE filas_telefonia ADD COLUMN IF NOT EXISTS servidor VARCHAR(50) NOT NULL DEFAULT 'PABX_PRINCIPAL';",
+        "ALTER TABLE telefonia_filas_config ADD COLUMN IF NOT EXISTS ramal_acesso VARCHAR(20);",
     ]
     for stmt in statements:
         try:
@@ -107,6 +165,22 @@ def _seed_default_users():
             "equipe_filtro": "Atendimento N1",
             "matricula": "OP1002",
         },
+        {
+            "nome": "Supervisor Operacional",
+            "login": "supervisor",
+            "senha": os.getenv("WFM_SUP_DEFAULT_PASSWORD", "sup123456"),
+            "perfil": "supervisor",
+            "equipe_filtro": "TODAS",
+            "matricula": "SUP001",
+        },
+        {
+            "nome": "Administrador Telefonia",
+            "login": "admin",
+            "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123"),
+            "perfil": "admin",
+            "equipe_filtro": "TODAS",
+            "matricula": "ADM001",
+        },
     ]
 
     for item in users:
@@ -139,12 +213,15 @@ def _seed_default_telephony():
                     nome_exibicao=q["nome_exibicao"],
                     descricao=q["descricao"],
                     asterisk_queue=q["asterisk_queue"],
+                    ramal_acesso=q.get("ramal_acesso"),
                     strategy=q["strategy"],
                     timeout=q["timeout"],
                     canal="voz",
                     ativo=True,
                 )
             )
+        elif not cfg.ramal_acesso and q.get("ramal_acesso"):
+            cfg.ramal_acesso = q["ramal_acesso"]
 
         fila = FilasTelefonia.query.filter_by(id=q["id"], servidor=server_name).first()
         if not fila:
@@ -205,8 +282,27 @@ def _seed_default_telephony():
                 )
             )
 
+    for p in DEFAULT_PAUSES:
+        if not TelefoniaPausasConfig.query.filter_by(codigo=p["codigo"]).first():
+            db.session.add(
+                TelefoniaPausasConfig(
+                    codigo=p["codigo"],
+                    nome=p["nome"],
+                    descricao=p["descricao"],
+                    tempo_maximo_seg=p["tempo_maximo_seg"],
+                    produtiva=p["produtiva"],
+                    ordem=p["ordem"],
+                    ativa=True,
+                )
+            )
+
     db.session.commit()
-    print("[✓] Filas e ramais WebRTC base inicializados com sucesso.")
+    try:
+        from services.telephony_service import sync_asterisk_custom_configs
+        sync_asterisk_custom_configs(reload_ami=False)
+    except Exception:
+        pass
+    print("[✓] Filas, pausas e ramais WebRTC base inicializados com sucesso.")
 
 
 def init_database():

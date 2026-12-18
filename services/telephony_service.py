@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import redis
@@ -21,7 +22,9 @@ from database.models import (
     Funcionarios,
     TelefoniaCurvasIntraday,
     TelefoniaFilasConfig,
+    TelefoniaPausasConfig,
     TelefoniaRamais,
+    Usuarios,
 )
 from services.ami_client import AmiError, AmiSyncClient
 
@@ -53,30 +56,89 @@ def get_ami_heartbeat() -> Dict[str, Any]:
         return {"connected": False, "reason": str(exc)}
 
 
-def get_live_queues(servidor: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Retorna filas ao vivo do Redis (Worker AMI) com fallback para o banco de dados."""
+def get_live_queues(servidor: Optional[str] = None, include_inactive: bool = False) -> List[Dict[str, Any]]:
+    """Retorna filas ao vivo do Redis (Worker AMI) enriquecidas com config do banco."""
+    configs = TelefoniaFilasConfig.query.order_by(TelefoniaFilasConfig.id).all()
+    cfg_by_code = {c.codigo: c for c in configs}
+    cfg_by_ast = {c.asterisk_queue: c for c in configs}
+
+    raw_queues: List[Dict[str, Any]] = []
     client = get_redis_client()
     if client is not None:
         try:
             raw_map = client.hgetall(REDIS_KEY_QUEUES)
             if raw_map:
-                queues = [json.loads(val) for val in raw_map.values()]
+                raw_queues = [json.loads(val) for val in raw_map.values()]
                 if servidor:
-                    queues = [q for q in queues if (q.get("servidor") or "").upper() == servidor.upper()]
-                queues.sort(key=lambda q: int(q.get("id") or 0))
-                if queues:
-                    return queues
+                    raw_queues = [q for q in raw_queues if (q.get("servidor") or "").upper() == servidor.upper()]
         except Exception:
-            pass
+            raw_queues = []
 
-    query = FilasTelefonia.query
-    if servidor:
-        query = query.filter_by(servidor=servidor)
-    else:
-        server_rows = query.filter_by(servidor=Config.ASTERISK_SERVER_NAME).all()
-        if server_rows:
-            return [f.to_dict() for f in server_rows]
-    return [f.to_dict() for f in query.all()]
+    if not raw_queues:
+        query = FilasTelefonia.query
+        if servidor:
+            query = query.filter_by(servidor=servidor)
+        else:
+            server_rows = query.filter_by(servidor=Config.ASTERISK_SERVER_NAME).all()
+            if server_rows:
+                raw_queues = [f.to_dict() for f in server_rows]
+            else:
+                raw_queues = [f.to_dict() for f in query.all()]
+
+    merged: List[Dict[str, Any]] = []
+    seen_codes = set()
+    for q in raw_queues:
+        item = dict(q)
+        code = str(item.get("codigo") or item.get("asterisk_queue") or item.get("name") or "").strip()
+        cfg = cfg_by_code.get(code) or cfg_by_ast.get(code)
+        if not cfg and item.get("name"):
+            cfg = next((c for c in configs if c.nome_exibicao.lower() == str(item["name"]).lower()), None)
+        if cfg:
+            if not include_inactive and not cfg.ativo:
+                continue
+            item["codigo"] = cfg.codigo
+            item["config_id"] = cfg.id
+            item["name"] = cfg.nome_exibicao
+            item["description"] = cfg.descricao or cfg.nome_exibicao
+            item["ramal_acesso"] = cfg.ramal_acesso
+            item["strategy"] = cfg.strategy
+            item["timeout"] = cfg.timeout
+            item["service_level_seconds"] = cfg.service_level_seconds
+            item["ativo"] = cfg.ativo
+            seen_codes.add(cfg.codigo)
+        merged.append(item)
+
+    for cfg in configs:
+        if cfg.codigo in seen_codes:
+            continue
+        if not include_inactive and not cfg.ativo:
+            continue
+        merged.append({
+            "id": cfg.id + 100,
+            "config_id": cfg.id,
+            "servidor": Config.ASTERISK_SERVER_NAME,
+            "codigo": cfg.codigo,
+            "name": cfg.nome_exibicao,
+            "description": cfg.descricao or cfg.nome_exibicao,
+            "ramal_acesso": cfg.ramal_acesso,
+            "strategy": cfg.strategy,
+            "timeout": cfg.timeout,
+            "service_level_seconds": cfg.service_level_seconds,
+            "ativo": cfg.ativo,
+            "loggedIn": 0,
+            "available": 0,
+            "talking": 0,
+            "paused": 0,
+            "waiting": 0,
+            "answered": 0,
+            "abandoned": 0,
+            "sumBillable": 0,
+            "sumHoldTime": 0,
+            "total": 0,
+        })
+
+    merged.sort(key=lambda item: int(item.get("config_id") or item.get("id") or 0))
+    return merged
 
 
 def get_live_active_calls() -> List[Dict[str, Any]]:
@@ -331,3 +393,210 @@ def check_system_health() -> Dict[str, Any]:
         "redis": {"ok": redis_ok, "error": redis_error},
         "ami_worker": ami_hb,
     }
+
+
+BUILTIN_QUEUES = {"atendimento_n1", "suporte_n2", "retencao", "comercial"}
+BUILTIN_RAMAIS = {"1001", "1002", "1003", "1004"}
+
+
+def get_live_pauses(include_inactive: bool = False) -> List[Dict[str, Any]]:
+    query = TelefoniaPausasConfig.query
+    if not include_inactive:
+        query = query.filter_by(ativa=True)
+    rows = query.order_by(TelefoniaPausasConfig.ordem, TelefoniaPausasConfig.nome).all()
+    return [r.to_dict() for r in rows]
+
+
+def get_next_queue_extension() -> str:
+    used = set()
+    for c in TelefoniaFilasConfig.query.all():
+        if c.ramal_acesso and str(c.ramal_acesso).isdigit():
+            used.add(int(c.ramal_acesso))
+    candidate = max([6004, *used]) + 1
+    return str(candidate)
+
+
+def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
+    """Gera arquivos customizados para o Asterisk e recarrega PJSIP/Filas/Dialplan via AMI."""
+    custom_dir_raw = os.getenv("ASTERISK_CUSTOM_DIR", "/etc/asterisk/custom").strip()
+    custom_dir = Path(custom_dir_raw) if custom_dir_raw else None
+    written_files: List[str] = []
+
+    if custom_dir and custom_dir.exists() and custom_dir.is_dir():
+        try:
+            # 1. Filas customizadas
+            queues_lines = ["; Gerado automaticamente pela WFM API - nao editar manualmente"]
+            extens_lines = [
+                "; Gerado automaticamente pela WFM API - nao editar manualmente",
+                "[from-internal](+)",
+            ]
+            custom_queues = (
+                TelefoniaFilasConfig.query.filter_by(ativo=True)
+                .order_by(TelefoniaFilasConfig.id)
+                .all()
+            )
+            for q in custom_queues:
+                if q.asterisk_queue not in BUILTIN_QUEUES:
+                    queues_lines.extend(
+                        [
+                            f"[{q.asterisk_queue}](queue-base)",
+                            f"strategy = {q.strategy or 'rrmemory'}",
+                            f"timeout = {int(q.timeout or 20)}",
+                            "",
+                        ]
+                    )
+                if q.ramal_acesso and q.asterisk_queue not in BUILTIN_QUEUES:
+                    extens_lines.extend(
+                        [
+                            f"exten => {q.ramal_acesso},1,NoOp(Entrada direta fila {q.asterisk_queue})",
+                            " same => n,Answer()",
+                            f" same => n,Queue({q.asterisk_queue},t,,,300)",
+                            " same => n,Hangup()",
+                            "",
+                        ]
+                    )
+
+            # 2. Ramais WebRTC customizados (alem de 1001..1004)
+            pjsip_lines = ["; Gerado automaticamente pela WFM API - nao editar manualmente"]
+            custom_ramais = (
+                TelefoniaRamais.query.filter_by(ativo=True)
+                .order_by(TelefoniaRamais.ramal)
+                .all()
+            )
+            for r in custom_ramais:
+                if r.ramal in BUILTIN_RAMAIS:
+                    continue
+                display = (r.display_name or f"Operador {r.ramal}").replace('"', "")
+                pjsip_lines.extend(
+                    [
+                        f"[{r.ramal}](webrtc-endpoint)",
+                        f"auth={r.ramal}",
+                        f"aors={r.ramal}",
+                        f'callerid="{display}" <{r.ramal}>',
+                        "",
+                        f"[{r.ramal}](webrtc-auth)",
+                        f"username={r.sip_username}",
+                        f"password={r.sip_secret}",
+                        "",
+                        f"[{r.ramal}](webrtc-aor)",
+                        "",
+                    ]
+                )
+
+            (custom_dir / "queues_custom.conf").write_text("\n".join(queues_lines) + "\n", encoding="utf-8")
+            (custom_dir / "extensions_custom.conf").write_text("\n".join(extens_lines) + "\n", encoding="utf-8")
+            (custom_dir / "pjsip_custom.conf").write_text("\n".join(pjsip_lines) + "\n", encoding="utf-8")
+            written_files = ["queues_custom.conf", "extensions_custom.conf", "pjsip_custom.conf"]
+        except OSError:
+            pass
+
+    reloaded: Dict[str, Any] = {}
+    if reload_ami and written_files:
+        try:
+            with open_ami_client() as ami:
+                for cmd in ("pjsip reload", "queue reload all", "dialplan reload"):
+                    reloaded[cmd] = ami.command(cmd).get("Response")
+        except (AmiError, OSError) as exc:
+            reloaded["error"] = str(exc)
+
+    return {"written": written_files, "reloaded": reloaded}
+
+
+def update_agent_redis_optimistic(
+    ramal: str,
+    *,
+    online: Optional[bool] = None,
+    global_status: Optional[str] = None,
+    pause_type: Optional[str] = None,
+    active_queues: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    client = get_redis_client()
+    if client is None:
+        return None
+    try:
+        raw = client.hget(REDIS_KEY_AGENTS, ramal)
+        state = json.loads(raw) if raw else {"ramal": ramal}
+        now_iso = datetime.now().isoformat()
+        if online is not None:
+            state["online"] = online
+            state["status"] = "Online" if online else "Offline"
+        if global_status is not None:
+            prev_status = state.get("globalStatus")
+            state["globalStatus"] = global_status
+            if global_status == "pause":
+                if prev_status != "pause" or not state.get("lastPauseAt"):
+                    state["lastPauseAt"] = now_iso
+                state["pauseType"] = pause_type or state.get("pauseType") or "Pausa"
+                state["atividade_atual"] = f"Pausa ({state['pauseType']})"
+                state["state"] = "pause"
+            elif global_status == "idle":
+                state["lastPauseAt"] = None
+                state["pauseType"] = None
+                state["atividade_atual"] = "Disponível"
+                state["state"] = "available"
+            elif global_status == "offline":
+                state["lastPauseAt"] = None
+                state["pauseType"] = None
+                state["atividade_atual"] = "Desconectado"
+                state["state"] = "offline"
+        if active_queues is not None:
+            state["activeQueues"] = active_queues
+            state["queue"] = ", ".join(active_queues)
+            state["vqs"] = state["queue"]
+        state["atualizado_em"] = now_iso
+        client.hset(REDIS_KEY_AGENTS, ramal, json.dumps(state, ensure_ascii=False))
+        return state
+    except Exception:
+        return None
+
+
+def get_team_extensions_summary() -> List[Dict[str, Any]]:
+    ramais = TelefoniaRamais.query.order_by(TelefoniaRamais.ramal).all()
+    users_by_id = {u.id: u for u in Usuarios.query.all()}
+    funcs_by_mat = {
+        str(f.matricula).strip(): f
+        for f in Funcionarios.query.all()
+        if f.matricula
+    }
+
+    redis_agents: Dict[str, Dict[str, Any]] = {}
+    client = get_redis_client()
+    if client is not None:
+        try:
+            for k, v in client.hgetall(REDIS_KEY_AGENTS).items():
+                redis_agents[str(k)] = json.loads(v)
+        except Exception:
+            pass
+
+    rows: List[Dict[str, Any]] = []
+    for r in ramais:
+        user_obj = users_by_id.get(r.usuario_id) if r.usuario_id else None
+        mat = str(r.matricula or (user_obj.matricula if user_obj else "") or "").strip()
+        func_obj = funcs_by_mat.get(mat) if mat else None
+        live = redis_agents.get(r.ramal) or {}
+        assigned = [q.strip() for q in (r.queues or "").split(",") if q.strip()]
+        active_queues = live.get("activeQueues") if isinstance(live.get("activeQueues"), list) else []
+        rows.append(
+            {
+                "id": r.id,
+                "ramal": r.ramal,
+                "display_name": r.display_name or (user_obj.nome if user_obj else f"Ramal {r.ramal}"),
+                "usuario_id": r.usuario_id,
+                "usuario_nome": user_obj.nome if user_obj else None,
+                "usuario_login": user_obj.login if user_obj else None,
+                "perfil": user_obj.perfil if user_obj else None,
+                "matricula": mat or None,
+                "supervisor": func_obj.supervisor if func_obj else None,
+                "equipe": func_obj.equipe if func_obj else (user_obj.equipe_filtro if user_obj else None),
+                "queues_vinculadas": assigned,
+                "activeQueues": active_queues,
+                "online": bool(live.get("online", False)),
+                "globalStatus": live.get("globalStatus") or ("idle" if live.get("online") else "offline"),
+                "pauseType": live.get("pauseType"),
+                "lastPauseAt": live.get("lastPauseAt"),
+                "atividade_atual": live.get("atividade_atual") or ("Disponível" if live.get("online") else "Offline"),
+                "status_registro": live.get("status_registro") or r.status_registro or "offline",
+                "ativo": r.ativo,
+            }
+        )
+    return rows
