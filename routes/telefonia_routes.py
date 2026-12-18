@@ -229,7 +229,7 @@ def remover_pausa_telefonia(pausa_id: int):
 @telefonia_bp.route("/telefonia/usuarios-opcoes", methods=["GET"])
 @require_profiles("admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
 def listar_usuarios_telefonia():
-    users = Usuarios.query.filter_by(ativo=True).order_by(Usuarios.nome).all()
+    users = Usuarios.query.order_by(Usuarios.nome).all()
     return jsonify([
         {
             "id": u.id,

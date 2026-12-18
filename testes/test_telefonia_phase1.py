@@ -372,7 +372,11 @@ class TestTelephonyPhase1(unittest.TestCase):
         self.assertEqual(resp_sup.status_code, 200)
         sup_headers = {"Authorization": f"Bearer {resp_sup.get_json()['token']}"}
 
-        # Admin: pausas seedadas + CRUD de pausa
+        # Admin: opcoes de usuarios, pausas seedadas + CRUD de pausa
+        users_opts = self.client.get("/api/telefonia/usuarios-opcoes", headers=admin_headers)
+        self.assertEqual(users_opts.status_code, 200)
+        self.assertGreaterEqual(len(users_opts.get_json()), 4)
+
         pauses_list = self.client.get("/api/telefonia/pausas", headers=admin_headers)
         self.assertEqual(pauses_list.status_code, 200)
         self.assertGreaterEqual(len(pauses_list.get_json()), 6)
