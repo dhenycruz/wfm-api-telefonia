@@ -2,6 +2,8 @@
 rtpstart=10000
 rtpend=20000
 icesupport=yes
-stunaddr=${ASTERISK_STUN_HOSTPORT}
+${ASTERISK_STUN_LINE}
 strictrtp=yes
 probation=4
+
+${ASTERISK_ICE_CANDIDATES_BLOCK}

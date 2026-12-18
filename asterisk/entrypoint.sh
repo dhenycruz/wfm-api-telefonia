@@ -7,6 +7,7 @@ export ASTERISK_AMI_USER="${ASTERISK_AMI_USER:-wfm_ami}"
 export ASTERISK_AMI_SECRET="${ASTERISK_AMI_SECRET:-troque_esta_senha_ami}"
 export ASTERISK_SIP_DEFAULT_SECRET="${ASTERISK_SIP_DEFAULT_SECRET:-AvlisSip2026!}"
 export ASTERISK_LOCAL_NET="${ASTERISK_LOCAL_NET:-192.168.0.0/16}"
+export ASTERISK_WG_LOCAL_IP="${ASTERISK_WG_LOCAL_IP:-}"
 
 # rtp.conf espera host:porta sem prefixo "stun:"
 RAW_STUN="${ASTERISK_STUN_URL:-stun.l.google.com:19302}"
@@ -14,13 +15,30 @@ export ASTERISK_STUN_HOSTPORT="${RAW_STUN#stun:}"
 
 # Linhas de NAT opcionais (preencher somente em produção atrás de NAT público / VPS)
 if [ -n "${ASTERISK_EXTERNAL_IP:-}" ]; then
-    export ASTERISK_NAT_BLOCK="external_media_address=${ASTERISK_EXTERNAL_IP}
+    if [ -n "${ASTERISK_WG_LOCAL_IP:-}" ]; then
+        # Com túnel WireGuard + cloudflared em 127.0.0.1, omitimos 127.0.0.0/8 do local_net
+        # para que o Asterisk reescreva o SDP externo para o IP público da VPS.
+        export ASTERISK_NAT_BLOCK="external_media_address=${ASTERISK_EXTERNAL_IP}
+external_signaling_address=${ASTERISK_EXTERNAL_IP}
+local_net=${ASTERISK_LOCAL_NET}
+local_net=10.200.0.0/24
+local_net=100.64.0.0/10"
+        export ASTERISK_STUN_LINE="; stunaddr desativado com ASTERISK_WG_LOCAL_IP para nao anunciar IP do CGNAT"
+        export ASTERISK_ICE_CANDIDATES_BLOCK="[ice_host_candidates]
+${ASTERISK_WG_LOCAL_IP} => ${ASTERISK_EXTERNAL_IP}"
+    else
+        export ASTERISK_NAT_BLOCK="external_media_address=${ASTERISK_EXTERNAL_IP}
 external_signaling_address=${ASTERISK_EXTERNAL_IP}
 local_net=${ASTERISK_LOCAL_NET}
 local_net=127.0.0.0/8
 local_net=100.64.0.0/10"
+        export ASTERISK_STUN_LINE="stunaddr=${ASTERISK_STUN_HOSTPORT}"
+        export ASTERISK_ICE_CANDIDATES_BLOCK="; [ice_host_candidates] desativado"
+    fi
 else
     export ASTERISK_NAT_BLOCK="; NAT externo desativado para testes em LAN/Tailscale"
+    export ASTERISK_STUN_LINE="stunaddr=${ASTERISK_STUN_HOSTPORT}"
+    export ASTERISK_ICE_CANDIDATES_BLOCK="; [ice_host_candidates] desativado"
 fi
 
 mkdir -p /var/run/asterisk /etc/asterisk/keys /etc/asterisk/custom /var/spool/asterisk/monitor /var/log/asterisk
@@ -36,7 +54,7 @@ if [ ! -f /etc/asterisk/keys/asterisk.crt ] || [ ! -f /etc/asterisk/keys/asteris
 fi
 
 # Lista explícita de variáveis evita substituir ${EXTEN} e ${CALLERID(...)} no dialplan
-SUBST_VARS='${ASTERISK_HTTP_PORT} ${ASTERISK_AMI_PORT} ${ASTERISK_AMI_USER} ${ASTERISK_AMI_SECRET} ${ASTERISK_SIP_DEFAULT_SECRET} ${ASTERISK_STUN_HOSTPORT} ${ASTERISK_NAT_BLOCK}'
+SUBST_VARS='${ASTERISK_HTTP_PORT} ${ASTERISK_AMI_PORT} ${ASTERISK_AMI_USER} ${ASTERISK_AMI_SECRET} ${ASTERISK_SIP_DEFAULT_SECRET} ${ASTERISK_STUN_HOSTPORT} ${ASTERISK_NAT_BLOCK} ${ASTERISK_STUN_LINE} ${ASTERISK_ICE_CANDIDATES_BLOCK}'
 
 for tmpl in http.conf.tmpl rtp.conf.tmpl manager.conf.tmpl pjsip.conf.tmpl; do
     out="/etc/asterisk/${tmpl%.tmpl}"
