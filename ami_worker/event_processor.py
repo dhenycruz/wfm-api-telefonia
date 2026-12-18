@@ -277,11 +277,11 @@ class AmiEventProcessor:
         if online and not first_login:
             first_login = now_iso
 
-        last_login = existing.get("lastLoginAt") if online else existing.get("lastLoginAt")
+        last_login = existing.get("lastLoginAt") if online else None
         if online and not existing.get("online"):
             last_login = now_iso
 
-        last_idle = existing.get("lastIdleAt")
+        last_idle = existing.get("lastIdleAt") if online else None
         if online and global_status == "idle" and existing.get("globalStatus") != "idle":
             last_idle = now_iso
 

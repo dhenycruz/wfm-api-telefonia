@@ -552,6 +552,9 @@ def update_agent_redis_optimistic(
             elif global_status == "offline":
                 state["lastPauseAt"] = None
                 state["pauseType"] = None
+                state["lastLoginAt"] = None
+                state["lastIdleAt"] = None
+                state["voiceStatusTime"] = 0
                 state["atividade_atual"] = "Desconectado"
                 state["state"] = "offline"
         if active_queues is not None:
