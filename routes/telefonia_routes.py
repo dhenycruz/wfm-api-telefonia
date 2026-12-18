@@ -421,7 +421,7 @@ def operador_entrar_filas():
             responses = {}
             for q in queues:
                 responses[q] = ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=False)
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", active_queues=queues)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", active_queues=queues, emit_socket=True)
         return jsonify({"mensagem": "Operador logado nas filas.", "ramal": ramal_cfg.ramal, "queues": queues, "ami": responses}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -446,7 +446,7 @@ def operador_sair_filas():
             responses = {}
             for q in queues:
                 responses[q] = ami.queue_remove(queue=q, interface=interface)
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[])
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[], emit_socket=True)
         return jsonify({"mensagem": "Operador deslogado das filas.", "ramal": ramal_cfg.ramal, "queues": queues, "ami": responses}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -467,7 +467,7 @@ def operador_pausar():
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=True, reason=motivo, queue=queue)
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo, emit_socket=True)
         return jsonify({"mensagem": "Pausa acionada.", "ramal": ramal_cfg.ramal, "motivo": motivo, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -487,7 +487,7 @@ def operador_despausar():
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=False, reason="Disponível", queue=queue)
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle")
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", emit_socket=True)
         return jsonify({"mensagem": "Operador disponível.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -578,6 +578,7 @@ def supervisor_definir_filas_operador(ramal: str):
                 online=bool(clean_queues),
                 global_status="idle" if clean_queues else "offline",
                 active_queues=clean_queues,
+                emit_socket=True,
             )
         except (AmiError, OSError) as exc:
             return jsonify({"erro": f"Filas salvas no banco, mas houve erro ao aplicar no Asterisk: {exc}"}), 503
@@ -612,7 +613,7 @@ def supervisor_colocar_operador_fila(ramal: str):
                 q: ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=False)
                 for q in queues
             }
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", active_queues=queues)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", active_queues=queues, emit_socket=True)
         return jsonify({"mensagem": "Operador colocado nas filas.", "ramal": ramal_cfg.ramal, "queues": queues, "ami": responses}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -634,7 +635,7 @@ def supervisor_retirar_operador_fila(ramal: str):
     try:
         with open_ami_client() as ami:
             responses = {q: ami.queue_remove(queue=q, interface=interface) for q in queues}
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[])
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[], emit_socket=True)
         return jsonify({"mensagem": "Operador retirado das filas.", "ramal": ramal_cfg.ramal, "ami": responses}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -654,7 +655,7 @@ def supervisor_pausar_operador(ramal: str):
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=True, reason=motivo, queue=queue)
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo)
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo, emit_socket=True)
         return jsonify({"mensagem": "Pausa aplicada ao operador.", "ramal": ramal_cfg.ramal, "motivo": motivo, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
@@ -673,7 +674,7 @@ def supervisor_despausar_operador(ramal: str):
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=False, reason="Disponível", queue=queue)
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle")
+        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", emit_socket=True)
         return jsonify({"mensagem": "Operador liberado para atendimento.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503

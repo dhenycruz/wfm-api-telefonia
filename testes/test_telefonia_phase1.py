@@ -610,6 +610,56 @@ class TestTelephonyPhase1(unittest.TestCase):
             self.assertEqual(ana_user.nome, "Ana Paula Costa Silva")
             self.assertEqual(ana_ramal.display_name, "Ana Paula Costa Silva")
 
+    def test_pause_elapsed_and_redis_optimistic_sync(self):
+        import json
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+        from services import telephony_service as ts
+
+        fake_redis = FakeRedis()
+        with app.app_context():
+            processor = AmiEventProcessor(redis_client=fake_redis, server_name="PABX_TEST")
+            # Warm cache in memory with idle state
+            processor.process_event({
+                "Event": "QueueMemberAdded",
+                "Queue": "atendimento_n1",
+                "Interface": "PJSIP/1001",
+                "Paused": "0",
+            })
+
+            # API sets optimistic pause 45s ago in Redis directly
+            pause_dt = (datetime.now(ZoneInfo("America/Sao_Paulo")) - timedelta(seconds=45)).replace(microsecond=0)
+            pause_iso = pause_dt.isoformat()
+            cached = json.loads(fake_redis.hget("wfm:telephony:agents", "1001"))
+            cached["globalStatus"] = "pause"
+            cached["pauseType"] = "NR-17 (10 min)"
+            cached["lastPauseAt"] = pause_iso
+            fake_redis.hset("wfm:telephony:agents", "1001", json.dumps(cached))
+
+            # AMI worker must read Redis first so it preserves lastPauseAt instead of overwriting from memory cache
+            processor.process_event({
+                "Event": "QueueMemberPause",
+                "Queue": "atendimento_n1",
+                "Interface": "PJSIP/1001",
+                "Paused": "1",
+                "PausedReason": "NR-17 (10 min)",
+            })
+            after_ami = json.loads(fake_redis.hget("wfm:telephony:agents", "1001"))
+            self.assertEqual(after_ami["lastPauseAt"], pause_iso)
+            self.assertIn("serverNow", after_ami)
+
+            with patch("services.telephony_service.get_redis_client", return_value=fake_redis):
+                summary = ts.get_team_extensions_summary()
+                op_1001 = next(r for r in summary if r["ramal"] == "1001")
+                self.assertEqual(op_1001["lastPauseAt"], pause_iso)
+                self.assertIn("serverNow", op_1001)
+                self.assertGreaterEqual(op_1001["pauseElapsedSeconds"], 44)
+                self.assertLessEqual(op_1001["pauseElapsedSeconds"], 48)
+
+                live_payload = ts.get_live_agents_payload()
+                self.assertIn("serverNow", live_payload)
+                self.assertIn("-03:00", live_payload["serverNow"])
+
 
 if __name__ == "__main__":
     unittest.main()

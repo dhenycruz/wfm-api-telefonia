@@ -36,6 +36,23 @@ REDIS_KEY_QUEUES = "wfm:telephony:queues"
 REDIS_KEY_AGENTS = "wfm:telephony:agents"
 REDIS_KEY_CALLS_ACTIVE = "wfm:telephony:calls:active"
 REDIS_KEY_HEARTBEAT = "wfm:telephony:ami_heartbeat"
+_TZ_SP = ZoneInfo("America/Sao_Paulo")
+
+
+def _now_sp_aware() -> datetime:
+    return datetime.now(_TZ_SP).replace(microsecond=0)
+
+
+def _compute_pause_elapsed_seconds(last_pause_raw: Any, now_dt: datetime) -> int:
+    if not last_pause_raw:
+        return 0
+    try:
+        parsed = datetime.fromisoformat(str(last_pause_raw).strip())
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_TZ_SP)
+        return max(0, int((now_dt - parsed).total_seconds()))
+    except (TypeError, ValueError):
+        return 0
 
 
 def get_redis_client() -> Optional[redis.Redis]:
@@ -163,7 +180,7 @@ def get_live_agents_payload() -> Dict[str, Any]:
     Monta o payload em tempo real de operadores no formato esperado por /realtime e /vq,
     combinando o estado vivo no Redis (alimentado pela AMI) com os ramais/funcionários do banco.
     """
-    now_iso = datetime.now().isoformat()
+    now_iso = _now_sp_aware().isoformat()
     redis_agents_by_ramal: Dict[str, Dict[str, Any]] = {}
     redis_agents_by_mat: Dict[str, Dict[str, Any]] = {}
 
@@ -251,6 +268,7 @@ def get_live_agents_payload() -> Dict[str, Any]:
 
     return {
         "timestamp": now_iso,
+        "serverNow": now_iso,
         "count": len(rows),
         "rows": rows,
         "linhas": rows,
@@ -317,6 +335,7 @@ def get_station_payload(usuario: Any, ramal_override: Optional[str] = None) -> O
         "sip_domain": Config.ASTERISK_SIP_DOMAIN,
         "ice_servers": get_ice_servers(),
         "status_registro": (live_state or {}).get("status_registro") or ramal_cfg.status_registro,
+        "serverNow": _now_sp_aware().isoformat(),
         "live_state": live_state,
     }
 
@@ -523,6 +542,7 @@ def update_agent_redis_optimistic(
     pause_type: Optional[str] = None,
     active_queues: Optional[List[str]] = None,
     status_registro: Optional[str] = None,
+    emit_socket: bool = False,
 ) -> Optional[Dict[str, Any]]:
     client = get_redis_client()
     if client is None:
@@ -530,7 +550,7 @@ def update_agent_redis_optimistic(
     try:
         raw = client.hget(REDIS_KEY_AGENTS, ramal)
         state = json.loads(raw) if raw else {"ramal": ramal}
-        now_iso = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(microsecond=0).isoformat()
+        now_iso = _now_sp_aware().isoformat()
         if online is not None:
             state["online"] = online
             state["status"] = "Online" if online else "Offline"
@@ -563,7 +583,10 @@ def update_agent_redis_optimistic(
             state["queue"] = ", ".join(active_queues)
             state["vqs"] = state["queue"]
         state["atualizado_em"] = now_iso
+        state["serverNow"] = now_iso
         client.hset(REDIS_KEY_AGENTS, ramal, json.dumps(state, ensure_ascii=False))
+        if emit_socket:
+            emit_telephony_socket("agent_status_change", state)
         return state
     except Exception:
         return None
@@ -694,6 +717,8 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
         except Exception:
             pass
 
+    now_sp = _now_sp_aware()
+    server_now_iso = now_sp.isoformat()
     rows: List[Dict[str, Any]] = []
     for r in ramais:
         user_obj = users_by_id.get(r.usuario_id) if r.usuario_id else None
@@ -702,6 +727,12 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
         live = redis_agents.get(r.ramal) or {}
         assigned = [q.strip() for q in (r.queues or "").split(",") if q.strip()]
         active_queues = live.get("activeQueues") if isinstance(live.get("activeQueues"), list) else []
+        global_status = live.get("globalStatus") or ("idle" if live.get("online") else "offline")
+        pause_elapsed = (
+            _compute_pause_elapsed_seconds(live.get("lastPauseAt"), now_sp)
+            if global_status == "pause"
+            else 0
+        )
         rows.append(
             {
                 "id": r.id,
@@ -717,9 +748,11 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
                 "queues_vinculadas": assigned,
                 "activeQueues": active_queues,
                 "online": bool(live.get("online", False)),
-                "globalStatus": live.get("globalStatus") or ("idle" if live.get("online") else "offline"),
+                "globalStatus": global_status,
                 "pauseType": live.get("pauseType"),
                 "lastPauseAt": live.get("lastPauseAt"),
+                "pauseElapsedSeconds": pause_elapsed,
+                "serverNow": server_now_iso,
                 "atividade_atual": live.get("atividade_atual") or ("Disponível" if live.get("online") else "Offline"),
                 "status_registro": live.get("status_registro") or r.status_registro or "offline",
                 "ativo": r.ativo,

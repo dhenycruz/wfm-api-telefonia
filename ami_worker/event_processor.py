@@ -156,8 +156,7 @@ class AmiEventProcessor:
                 logger.warning("Erro ao gravar agente '%s' no Redis: %s", ramal, exc)
 
     def _get_agent_state(self, ramal: str) -> Optional[Dict[str, Any]]:
-        if ramal in self._agents_state:
-            return dict(self._agents_state[ramal])
+        # Lê Redis primeiro para preservar atualizações otimistas feitas pela API HTTP (ex: lastPauseAt)
         if self.redis is not None:
             try:
                 raw = self.redis.hget(REDIS_KEY_AGENTS, ramal)
@@ -167,6 +166,8 @@ class AmiEventProcessor:
                     return dict(parsed)
             except Exception:
                 pass
+        if ramal in self._agents_state:
+            return dict(self._agents_state[ramal])
         return None
 
     def _save_active_call(self, uniqueid: str, data: Dict[str, Any]) -> None:
@@ -319,6 +320,7 @@ class AmiEventProcessor:
             "chatCurrentCapacity": 0,
             "currentCallId": current_call.get("uniqueid") if current_call else None,
             "currentCallerNum": current_call.get("calleridnum") if current_call else None,
+            "serverNow": now_iso,
             "atualizado_em": now_iso,
         }
 
@@ -631,10 +633,10 @@ class AmiEventProcessor:
 
         if dev_status in DEVICE_STATE_TALKING:
             global_status = "busy"
-            voice_ts = existing.get("voiceStatusTime") or int(now_sp().timestamp() * 1000)
+            voice_ts = existing.get("voiceStatusTime") or int(datetime.now(TZ_SAO_PAULO).timestamp() * 1000)
         elif dev_status in DEVICE_STATE_RINGING:
             global_status = "ringing"
-            voice_ts = existing.get("voiceStatusTime") or int(now_sp().timestamp() * 1000)
+            voice_ts = existing.get("voiceStatusTime") or int(datetime.now(TZ_SAO_PAULO).timestamp() * 1000)
         elif paused:
             global_status = "pause"
             voice_ts = 0
@@ -800,7 +802,7 @@ class AmiEventProcessor:
             online=True,
             global_status="busy",
             queues=queues,
-            voice_status_time=int(ts.timestamp() * 1000),
+            voice_status_time=int(datetime.now(TZ_SAO_PAULO).timestamp() * 1000),
             current_call=active_call,
         )
         self._save_agent_redis(ramal, agent_payload)
