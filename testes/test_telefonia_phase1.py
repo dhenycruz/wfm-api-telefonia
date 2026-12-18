@@ -1,0 +1,353 @@
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+# Configura ambiente isolado em memória antes de importar app/Config
+os.environ["WFM_DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["WFM_REDIS_URL"] = "none"
+os.environ["WFM_TELEPHONY_PROVIDER"] = "asterisk"
+os.environ["WFM_AUTH_ENABLED"] = "true"
+os.environ["WFM_API_PORT"] = "5002"
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from app import app
+from ami_worker.event_processor import AmiEventProcessor
+from database.connection import db
+from database.models import (
+    CallsReport,
+    FilasTelefonia,
+    Funcionarios,
+    HistoricoEstadosTimeline,
+    HistoricoLogin,
+    TelefoniaCurvasIntraday,
+    TelefoniaRamais,
+    Usuarios,
+)
+from init_db import _seed_default_telephony, _seed_default_users
+from services.ami_client import extract_ramal_from_interface, format_ami_action, parse_ami_packet
+
+
+class FakeRedis:
+    def __init__(self):
+        self.kv = {}
+        self.hashes = {}
+
+    def ping(self):
+        return True
+
+    def set(self, key, value, ex=None):
+        self.kv[key] = value
+
+    def get(self, key):
+        return self.kv.get(key)
+
+    def hset(self, name, key, value):
+        self.hashes.setdefault(name, {})[str(key)] = value
+
+    def hget(self, name, key):
+        return self.hashes.get(name, {}).get(str(key))
+
+    def hgetall(self, name):
+        return dict(self.hashes.get(name, {}))
+
+    def hdel(self, name, key):
+        self.hashes.get(name, {}).pop(str(key), None)
+
+
+class TestTelephonyPhase1(unittest.TestCase):
+    def setUp(self):
+        app.config["TESTING"] = True
+        self.ctx = app.app_context()
+        self.ctx.push()
+        db.create_all()
+        _seed_default_users()
+        _seed_default_telephony()
+
+        if not Funcionarios.query.filter_by(matricula="OP1001").first():
+            db.session.add(
+                Funcionarios(
+                    matricula="OP1001",
+                    nome_completo="Operador WebRTC 1001",
+                    status_atual="Ativo",
+                    supervisor="Supervisor Teste",
+                    coordenador="Coordenação Teste",
+                    equipe="Equipe Teste",
+                    celula="Atendimento N1",
+                    canal="Voz WebRTC",
+                    queue="atendimento_n1",
+                )
+            )
+            db.session.commit()
+
+        self.fake_redis = FakeRedis()
+        self.emitted = []
+        self.processor = AmiEventProcessor(
+            redis_client=self.fake_redis,
+            emit_fn=lambda name, payload: self.emitted.append((name, payload)),
+            server_name="PABX_PRINCIPAL",
+        )
+        self.client = app.test_client()
+
+    def tearDown(self):
+        db.session.remove()
+        db.drop_all()
+        self.ctx.pop()
+
+    def test_ami_protocol_helpers(self):
+        raw = "Event: QueueMemberPause\r\nQueue: atendimento_n1\r\nInterface: PJSIP/1001\r\nPaused: 1\r\nPausedReason: Lanche\r\n"
+        pkt = parse_ami_packet(raw)
+        self.assertEqual(pkt["Event"], "QueueMemberPause")
+        self.assertEqual(pkt["PausedReason"], "Lanche")
+        self.assertEqual(extract_ramal_from_interface("PJSIP/1001-0000000a"), "1001")
+
+        action_bytes = format_ami_action("Ping", {"ActionID": "abc123"})
+        self.assertEqual(action_bytes, b"Action: Ping\r\nActionID: abc123\r\n\r\n")
+
+    def test_ami_lifecycle_login_pause_call_abandon_and_intraday(self):
+        # 1. Registro SIP WebRTC
+        self.processor.process_event({
+            "Event": "ContactStatus",
+            "AOR": "1001",
+            "URI": "sip:1001@192.168.1.50:54321;transport=ws",
+            "ContactStatus": "Reachable",
+        })
+        ramal_db = TelefoniaRamais.query.filter_by(ramal="1001").first()
+        self.assertEqual(ramal_db.status_registro, "registered")
+        self.assertEqual(ramal_db.ultimo_ip, "192.168.1.50")
+
+        # 2. Operador entra na fila (login)
+        self.processor.process_event({
+            "Event": "QueueMemberAdded",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Paused": "0",
+        })
+        login_row = HistoricoLogin.query.filter_by(matricula="OP1001", logout_at=None).first()
+        self.assertIsNotNone(login_row)
+        timeline_idle = HistoricoEstadosTimeline.query.filter_by(matricula="OP1001", fim_estado=None).first()
+        self.assertEqual(timeline_idle.status_geral, "idle")
+
+        # 3. Operador entra em pausa e retorna
+        self.processor.process_event({
+            "Event": "QueueMemberPause",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Paused": "1",
+            "PausedReason": "Descanso 1 NR17",
+        })
+        timeline_pause = HistoricoEstadosTimeline.query.filter_by(matricula="OP1001", fim_estado=None).first()
+        self.assertEqual(timeline_pause.status_geral, "pause")
+        self.assertEqual(timeline_pause.tipo_pausa, "Descanso 1 NR17")
+
+        self.processor.process_event({
+            "Event": "QueueMemberPause",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Paused": "0",
+        })
+        timeline_idle_2 = HistoricoEstadosTimeline.query.filter_by(matricula="OP1001", fim_estado=None).first()
+        self.assertEqual(timeline_idle_2.status_geral, "idle")
+
+        # 4. Chamada entra, é atendida e finalizada
+        self.processor.process_event({
+            "Event": "QueueCallerJoin",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "1734500001.1",
+            "CallerIDNum": "11999998888",
+            "CallerIDName": "Cliente Teste",
+            "Position": "1",
+            "Count": "1",
+            "Channel": "PJSIP/trunk-0001",
+        })
+        self.processor.process_event({
+            "Event": "AgentConnect",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "1734500001.1",
+            "Interface": "PJSIP/1001",
+            "HoldTime": "12",
+            "RingTime": "3",
+        })
+        call_talking = CallsReport.query.filter_by(uniqueid="1734500001.1").first()
+        self.assertTrue(call_talking.assigned)
+        self.assertEqual(call_talking.lastassignedto, "OP1001")
+
+        self.processor.process_event({
+            "Event": "AgentComplete",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "1734500001.1",
+            "Interface": "PJSIP/1001",
+            "HoldTime": "12",
+            "TalkTime": "145",
+            "Reason": "caller",
+        })
+        call_done = CallsReport.query.filter_by(uniqueid="1734500001.1").first()
+        self.assertTrue(call_done.queuecallercomplete)
+        self.assertEqual(call_done.disposition, "ANSWERED")
+
+        # 5. Chamada abandonada
+        self.processor.process_event({
+            "Event": "QueueCallerJoin",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "1734500002.2",
+            "CallerIDNum": "11988887777",
+            "Position": "1",
+            "Count": "1",
+        })
+        self.processor.process_event({
+            "Event": "QueueCallerAbandon",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "1734500002.2",
+            "Position": "1",
+            "OriginalPosition": "1",
+            "HoldTime": "35",
+        })
+        call_aband = CallsReport.query.filter_by(uniqueid="1734500002.2").first()
+        self.assertTrue(call_aband.queuecallerabandon)
+        self.assertEqual(call_aband.queuecallerexitreason, "ABANDONED")
+
+        # 6. Snapshot intraday
+        saved_curves = self.processor.persist_intraday_snapshot()
+        self.assertGreaterEqual(saved_curves, 1)
+        curve_row = TelefoniaCurvasIntraday.query.filter_by(queue_codigo="atendimento_n1").first()
+        self.assertEqual(curve_row.answered, 1)
+        self.assertEqual(curve_row.abandoned, 1)
+        self.assertEqual(curve_row.sumBillable, 145)
+        self.assertEqual(curve_row.sumHoldTime, 47)
+
+        # 7. Operador sai da fila (logout)
+        self.processor.process_event({
+            "Event": "QueueMemberRemoved",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+        })
+        login_closed = HistoricoLogin.query.filter_by(matricula="OP1001").first()
+        self.assertIsNotNone(login_closed.logout_at)
+
+    def test_auth_and_station_routes(self):
+        # /health público responde mesmo sem Bearer token
+        resp_health = self.client.get("/health")
+        self.assertEqual(resp_health.status_code, 200)
+        self.assertTrue(resp_health.get_json()["database"]["ok"])
+
+        # Login do operador 1001 e consulta da própria estação WebRTC
+        resp_login = self.client.post(
+            "/api/login",
+            json={"login": "operador.1001", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_login.status_code, 200)
+        token = resp_login.get_json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        resp_station = self.client.get("/api/telefonia/estacao", headers=headers)
+        self.assertEqual(resp_station.status_code, 200)
+        station = resp_station.get_json()
+        self.assertEqual(station["ramal"], "1001")
+        self.assertIn("wss_url", station)
+        self.assertIn("ice_servers", station)
+
+        # Filas e agentes preservam contratos WFM
+        resp_filas = self.client.get("/api/telefonia/filas", headers=headers)
+        self.assertEqual(resp_filas.status_code, 200)
+        self.assertGreaterEqual(len(resp_filas.get_json()), 4)
+
+        resp_ag = self.client.get("/api/colaboradores_detalhes_teste")
+        self.assertEqual(resp_ag.status_code, 200)
+        self.assertIn("rows", resp_ag.get_json())
+
+    def test_operator_ami_control_and_wfm_contracts(self):
+        # Gera eventos completos para popular contratos WFM
+        self.processor.process_event({
+            "Event": "QueueMemberAdded",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Paused": "0",
+        })
+        self.processor.process_event({
+            "Event": "QueueMemberPause",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Paused": "1",
+            "PausedReason": "Descanso 1 NR17",
+        })
+        self.processor.process_event({
+            "Event": "QueueCallerJoin",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "1734500003.3",
+            "CallerIDNum": "11977776666",
+            "Position": "1",
+            "Count": "1",
+        })
+        # Simula que a chamada entrou na fila 48s antes do abandono
+        from datetime import timedelta
+        join_call = CallsReport.query.filter_by(uniqueid="1734500003.3").first()
+        join_call.queuecallerjoinat = join_call.queuecallerjoinat - timedelta(seconds=48)
+        db.session.commit()
+        self.processor.process_event({
+            "Event": "QueueCallerAbandon",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "1734500003.3",
+            "Position": "1",
+            "OriginalPosition": "1",
+            "HoldTime": "48",
+        })
+        self.processor.persist_intraday_snapshot()
+
+        # Login do operador
+        resp_login = self.client.post(
+            "/api/login",
+            json={"login": "operador.1001", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        token = resp_login.get_json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Valida curvas intraday e rotas de contratos WFM
+        resp_curva = self.client.get("/api/telefonia/curvas/atendimento_n1", headers=headers)
+        self.assertEqual(resp_curva.status_code, 200)
+        self.assertEqual(len(resp_curva.get_json()), 1)
+
+        resp_curva_legacy = self.client.get("/api/curva-historica-bd/atendimento_n1", headers=headers)
+        self.assertEqual(resp_curva_legacy.status_code, 200)
+        self.assertEqual(len(resp_curva_legacy.get_json()), 1)
+
+        resp_hist_login = self.client.get("/api/historico-login", headers=headers)
+        self.assertEqual(resp_hist_login.status_code, 200)
+        self.assertGreaterEqual(resp_hist_login.get_json()["total"], 1)
+
+        resp_timeline = self.client.get("/api/timeline/all", headers=headers)
+        self.assertEqual(resp_timeline.status_code, 200)
+        self.assertGreaterEqual(resp_timeline.get_json()["count"], 2)
+
+        resp_aband = self.client.get("/api/reports-abandoned-day", headers=headers)
+        self.assertEqual(resp_aband.status_code, 200)
+        self.assertEqual(resp_aband.get_json()["count"], 1)
+        self.assertEqual(resp_aband.get_json()["abandonos_mais_45s"], 1)
+
+        # Valida rotas de controle AMI do operador com cliente AMI simulado
+        fake_ami = MagicMock()
+        fake_ami.__enter__.return_value = fake_ami
+        fake_ami.__exit__.return_value = None
+        fake_ami.queue_add.return_value = {"Response": "Success"}
+        fake_ami.queue_pause.return_value = {"Response": "Success"}
+        fake_ami.originate.return_value = {"Response": "Success"}
+        fake_ami.queue_remove.return_value = {"Response": "Success"}
+
+        with patch("routes.telefonia_routes.open_ami_client", return_value=fake_ami):
+            self.assertEqual(self.client.post("/api/telefonia/operador/login", json={}, headers=headers).status_code, 200)
+            self.assertEqual(self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Lanche"}, headers=headers).status_code, 200)
+            self.assertEqual(self.client.post("/api/telefonia/operador/despausar", json={}, headers=headers).status_code, 200)
+            self.assertEqual(self.client.post("/api/telefonia/operador/discar", json={"destino": "*43"}, headers=headers).status_code, 200)
+            self.assertEqual(self.client.post("/api/telefonia/operador/logout", json={}, headers=headers).status_code, 200)
+
+        fake_ami.queue_add.assert_called_once()
+        fake_ami.queue_pause.assert_any_call(interface="PJSIP/1001", paused=True, reason="Lanche", queue=None)
+        fake_ami.originate.assert_called_once()
+        fake_ami.queue_remove.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

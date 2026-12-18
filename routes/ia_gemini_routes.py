@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from flask import Blueprint, request, jsonify
+from config import Config
 
 from google import genai
 from google.genai import types
@@ -324,7 +325,8 @@ def obter_dimensionamento_esperado(fila_slug, data_referencia_str):
     Busca na API de dimensionamentos o planejamento esperado.
     Retorna um dicionário com cronograma ou None.
     """
-    url = "http://10.0.1.180:5001/api/listar-dimensionamentos"
+    base_internal = Config.INTERNAL_API_URL
+    url = f"{base_internal}/api/listar-dimensionamentos"
     try:
         resp = requests.get(url, timeout=10)
         if resp.status_code != 200: return None
@@ -390,7 +392,7 @@ def obter_dimensionamento_esperado(fila_slug, data_referencia_str):
 # ==========================
 # EXTRAÇÃO DE DADOS (Do api2.py)
 # ==========================
-BASE_URL = "http://10.0.1.180:5001/api/curva-historica-bd/"
+BASE_URL = f"{Config.INTERNAL_API_URL}/api/curva-historica-bd/"
 
 def obter_dados_operacionais(fila_slug, data_inicio=None, data_fim=None):
     url = f"{BASE_URL}{fila_slug}"
@@ -835,7 +837,7 @@ def verificar_pausas_no_horario(data_hora: str):
     """
     print(f"\n🕒 [TOOL CHAMADA] verificar_pausas_no_horario | Horário: {data_hora}")
     
-    url = f"http://10.0.1.180:5001/api/timeline/snapshot"
+    url = f"{Config.INTERNAL_API_URL}/api/timeline/snapshot"
     params = {"data_hora": data_hora}
     
     try:

@@ -2,6 +2,7 @@
 
 from flask import Blueprint, jsonify
 from services.service import Service
+from services.telephony_service import get_intraday_curve
 import os
 from database.models import (
     RealtimeCurvaGeneralista,
@@ -61,15 +62,22 @@ def obter_curva_historica_openchannel(nome_da_fila):
         }), 404
     return jsonify(dados)
 
+@fila_curva_bp.route('/telefonia/curvas/<string:nome_da_fila>', methods=['GET'])
 @fila_curva_bp.route('/curva-historica-bd/<string:nome_da_fila>', methods=['GET'])
 def obter_curva_historica_teste(nome_da_fila):
-    chave_fila = nome_da_fila.lower().strip()
-    model_class = FILAS_MAP.get(chave_fila) or RealtimeCurvaGeneralista
-
     try:
-        dados_db = model_class.query.order_by(
-            desc(model_class.Data_Hora_Completa)
-        ).all()
-        return jsonify([dado.to_dict() for dado in dados_db]), 200
+        dados_unificados = get_intraday_curve(nome_da_fila)
+        if dados_unificados:
+            return jsonify(dados_unificados), 200
+
+        chave_fila = nome_da_fila.lower().strip()
+        model_class = FILAS_MAP.get(chave_fila)
+        if model_class:
+            dados_db = model_class.query.order_by(
+                desc(model_class.Data_Hora_Completa)
+            ).all()
+            return jsonify([dado.to_dict() for dado in dados_db]), 200
+
+        return jsonify([]), 200
     except Exception as e:
         return jsonify({"erro": "Erro ao buscar dados", "detalhes": str(e)}), 500

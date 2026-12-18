@@ -941,6 +941,7 @@ class FilasTelefonia(BaseModel):
         clean_name = white_label_map.get(raw_name.upper(), self.name)
         return {
             "id": self.id,
+            "servidor": self.servidor,
             "name": clean_name,
             "description": self.description or clean_name,
             "strategy": self.strategy,
@@ -1436,4 +1437,92 @@ class WfmAbonos(BaseModel):
         else:
             dados["tem_anexo"] = bool(tem_anexo)
         return dados
+
+
+# ---------------------------------------------------------
+# 15. TELEFONIA GENÉRICA (WebRTC / Asterisk PJSIP / Intraday)
+# ---------------------------------------------------------
+class TelefoniaFilasConfig(BaseModel):
+    __tablename__ = 'telefonia_filas_config'
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    codigo = db.Column(db.String(80), unique=True, nullable=False, index=True)
+    nome_exibicao = db.Column(db.String(120), nullable=False)
+    descricao = db.Column(db.String(255))
+    asterisk_queue = db.Column(db.String(80), unique=True, nullable=False, index=True)
+    strategy = db.Column(db.String(50), default='rrmemory')
+    timeout = db.Column(db.Integer, default=20)
+    service_level_seconds = db.Column(db.Integer, default=20)
+    canal = db.Column(db.String(30), default='voz')
+    ativo = db.Column(db.Boolean, default=True, nullable=False)
+    criado_em = db.Column(db.DateTime(timezone=True), server_default=func.now())
+    atualizado_em = db.Column(db.DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "codigo": self.codigo,
+            "nome_exibicao": self.nome_exibicao,
+            "descricao": self.descricao or self.nome_exibicao,
+            "asterisk_queue": self.asterisk_queue,
+            "strategy": self.strategy,
+            "timeout": self.timeout,
+            "service_level_seconds": self.service_level_seconds,
+            "canal": self.canal,
+            "ativo": self.ativo,
+            "criado_em": self.criado_em.isoformat() if self.criado_em else None,
+            "atualizado_em": self.atualizado_em.isoformat() if self.atualizado_em else None,
+        }
+
+
+class TelefoniaRamais(BaseModel):
+    __tablename__ = 'telefonia_ramais'
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    ramal = db.Column(db.String(20), unique=True, nullable=False, index=True)
+    sip_username = db.Column(db.String(50), unique=True, nullable=False)
+    sip_secret = db.Column(db.String(120), nullable=False)
+    display_name = db.Column(db.String(120))
+    webrtc_enabled = db.Column(db.Boolean, default=True, nullable=False)
+    matricula = db.Column(db.String(20), index=True)
+    usuario_id = db.Column(db.Integer, index=True)
+    queues = db.Column(db.Text, default='atendimento_n1')
+    status_registro = db.Column(db.String(30), default='offline')
+    ultimo_ip = db.Column(db.String(64))
+    ultimo_registro_em = db.Column(db.DateTime(timezone=True))
+    ativo = db.Column(db.Boolean, default=True, nullable=False)
+    criado_em = db.Column(db.DateTime(timezone=True), server_default=func.now())
+    atualizado_em = db.Column(db.DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    def to_dict(self, include_secret=False):
+        data = {
+            "id": self.id,
+            "ramal": self.ramal,
+            "sip_username": self.sip_username,
+            "display_name": self.display_name,
+            "webrtc_enabled": self.webrtc_enabled,
+            "matricula": self.matricula,
+            "usuario_id": self.usuario_id,
+            "queues": [q.strip() for q in (self.queues or '').split(',') if q.strip()],
+            "status_registro": self.status_registro,
+            "ultimo_ip": self.ultimo_ip,
+            "ultimo_registro_em": self.ultimo_registro_em.isoformat() if self.ultimo_registro_em else None,
+            "ativo": self.ativo,
+            "criado_em": self.criado_em.isoformat() if self.criado_em else None,
+            "atualizado_em": self.atualizado_em.isoformat() if self.atualizado_em else None,
+        }
+        if include_secret:
+            data["sip_secret"] = self.sip_secret
+        return data
+
+
+class TelefoniaCurvasIntraday(RealtimeCurvaBase):
+    __tablename__ = 'telefonia_curvas_intraday'
+    __table_args__ = (
+        db.UniqueConstraint('queue_codigo', 'data_coleta', 'hora_coleta', name='uq_telefonia_curva_slot'),
+    )
+
+    queue_codigo = db.Column(db.String(80), nullable=False, index=True)
+    servidor = db.Column(db.String(50), default='PABX_PRINCIPAL')
+
 

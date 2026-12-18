@@ -1,0 +1,102 @@
+[global]
+type=global
+user_agent=Avlis-PBX-WebRTC
+
+; =============================================================================
+; TRANSPORTES PJSIP
+; =============================================================================
+[transport-ws]
+type=transport
+protocol=ws
+bind=0.0.0.0
+${ASTERISK_NAT_BLOCK}
+
+[transport-udp]
+type=transport
+protocol=udp
+bind=0.0.0.0:5060
+${ASTERISK_NAT_BLOCK}
+
+; =============================================================================
+; TEMPLATES WEBRTC PARA NAVEGADOR (SIP.js / JsSIP)
+; =============================================================================
+[webrtc-endpoint](!)
+type=endpoint
+transport=transport-ws
+context=from-internal
+disallow=all
+allow=ulaw,alaw,g722
+direct_media=no
+ice_support=yes
+media_encryption=dtls
+dtls_verify=fingerprint
+dtls_setup=actpass
+dtls_cert_file=/etc/asterisk/keys/asterisk.crt
+dtls_private_key=/etc/asterisk/keys/asterisk.key
+use_avpf=yes
+media_use_received_transport=yes
+rtcp_mux=yes
+force_rport=yes
+rewrite_contact=yes
+rtp_symmetric=yes
+bundle=yes
+dtmf_mode=rfc4733
+
+[webrtc-aor](!)
+type=aor
+max_contacts=2
+remove_existing=yes
+qualify_frequency=30
+
+[webrtc-auth](!)
+type=auth
+auth_type=userpass
+
+; =============================================================================
+; RAMAIS WEBRTC INICIAIS (1001 - 1004)
+; =============================================================================
+[1001](webrtc-endpoint)
+auth=1001
+aors=1001
+callerid="Operador 1001" <1001>
+
+[1001](webrtc-auth)
+username=1001
+password=${ASTERISK_SIP_DEFAULT_SECRET}
+
+[1001](webrtc-aor)
+
+[1002](webrtc-endpoint)
+auth=1002
+aors=1002
+callerid="Operador 1002" <1002>
+
+[1002](webrtc-auth)
+username=1002
+password=${ASTERISK_SIP_DEFAULT_SECRET}
+
+[1002](webrtc-aor)
+
+[1003](webrtc-endpoint)
+auth=1003
+aors=1003
+callerid="Operador 1003" <1003>
+
+[1003](webrtc-auth)
+username=1003
+password=${ASTERISK_SIP_DEFAULT_SECRET}
+
+[1003](webrtc-aor)
+
+[1004](webrtc-endpoint)
+auth=1004
+aors=1004
+callerid="Operador 1004" <1004>
+
+[1004](webrtc-auth)
+username=1004
+password=${ASTERISK_SIP_DEFAULT_SECRET}
+
+[1004](webrtc-aor)
+
+#tryinclude pjsip_custom.conf

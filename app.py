@@ -1,7 +1,7 @@
 from gevent import monkey
 monkey.patch_all()
 
-from flask import Flask, request
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 from flask_socketio import SocketIO
 from flasgger import Swagger
@@ -16,6 +16,7 @@ from config import Config
 from database.connection import db
 import database.models
 from services.auth_middleware import init_auth_middleware
+from services.telephony_service import check_system_health
 
 from routes.fila_routes import fila_bp
 from routes.agents_routes import agents_bp
@@ -34,6 +35,7 @@ from routes.ocorrencias_operacionais_route import ocorrencias_bp
 from routes.wfm_campanhas_routes import wfm_campanhas_bp
 from routes.abonos_routes import abonos_bp
 from routes.ia_gemini_routes import ia_gemini_bp
+from routes.telefonia_routes import telefonia_bp
 
 
 app = Flask(__name__)
@@ -132,11 +134,20 @@ app.register_blueprint(ocorrencias_bp, url_prefix='/api')
 app.register_blueprint(wfm_campanhas_bp, url_prefix='/api')
 app.register_blueprint(abonos_bp, url_prefix='/api')
 app.register_blueprint(ia_gemini_bp, url_prefix='/api')
+app.register_blueprint(telefonia_bp, url_prefix='/api')
 
 
 @app.route("/")
 def index():
     return "API está no ar! Use a URL /api/ para acessar os endpoints."
+
+
+@app.route("/health")
+def health():
+    status = check_system_health()
+    code = 200 if status["database"]["ok"] else 503
+    return jsonify(status), code
+
 
 if __name__ == '__main__':
     os.makedirs('data', exist_ok=True)
@@ -144,9 +155,10 @@ if __name__ == '__main__':
     print("\n" + "="*50)
     print("  🚀 WFM API - REAL-TIME ENGINE (Socket.io)")
     print("="*50)
-    print(f"  🟢 Status: RODANDO")
-    print(f"  📡 Porta: 5001")
-    print(f"  🧠 Redis: CONECTADO ({Config.REDIS_URL})")
+    print("  🟢 Status: RODANDO")
+    print(f"  📡 Porta: {Config.API_PORT}")
+    print(f"  ☎️  Telefonia: {Config.TELEPHONY_PROVIDER}")
+    print(f"  🧠 Redis: {Config.REDIS_URL or 'memória local'}")
     print("="*50 + "\n")
     
-    socketio.run(app, debug=False, host='0.0.0.0', port=5001)
+    socketio.run(app, debug=False, host=Config.API_HOST, port=Config.API_PORT)

@@ -1,5 +1,7 @@
 from flask import Blueprint, jsonify
+from config import Config
 from services.service import Service
+from services.telephony_service import get_live_agents_payload
 from utils.function_operador_equipe import carregar_e_mesclar_dados
 from utils.function_operadores_equipe_teste import carregar_e_mesclar_dados_teste
 from utils.cache import simple_cache
@@ -278,6 +280,9 @@ def get_usuarios_por_supervisor_teste():
       500:
         description: Falha ao processar arquivos
     """
+    if Config.TELEPHONY_PROVIDER == 'asterisk':
+        return jsonify(get_live_agents_payload()), 200
+
     cached = simple_cache.get('colaboradores_detalhes_teste')
     if cached is not None:
         return jsonify(cached)

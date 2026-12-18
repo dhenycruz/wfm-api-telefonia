@@ -3,7 +3,8 @@ FROM python:3.11-slim
 # Evita geração de arquivos .pyc e garante logs em tempo real no Docker
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    TZ=America/Sao_Paulo
+    TZ=America/Sao_Paulo \
+    WFM_API_PORT=5002
 
 WORKDIR /app
 
@@ -24,9 +25,9 @@ COPY . .
 
 RUN mkdir -p /app/data
 
-EXPOSE 5001
+EXPOSE 5002
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:5001/ || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD sh -c "curl -f http://localhost:${WFM_API_PORT:-5002}/health || exit 1"
 
 CMD ["python", "app.py"]

@@ -1,0 +1,1147 @@
+"""
+Processador determinístico de eventos AMI para Redis, PostgreSQL e Socket.IO.
+Preserva os contratos WFM (filas_telefonia, historico_login, historico_estados_timeline,
+calls_report e telefonia_curvas_intraday) sem dependência de XCally ou nomes fixos MDS/MESP.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+from database.connection import db
+from database.models import (
+    CallsReport,
+    FilasTelefonia,
+    Funcionarios,
+    HistoricoEstadosTimeline,
+    HistoricoLogin,
+    TelefoniaCurvasIntraday,
+    TelefoniaFilasConfig,
+    TelefoniaRamais,
+)
+from services.ami_client import extract_ramal_from_interface
+
+logger = logging.getLogger("ami_worker.processor")
+
+TZ_SAO_PAULO = ZoneInfo("America/Sao_Paulo")
+
+REDIS_KEY_QUEUES = "wfm:telephony:queues"
+REDIS_KEY_AGENTS = "wfm:telephony:agents"
+REDIS_KEY_CALLS_ACTIVE = "wfm:telephony:calls:active"
+REDIS_KEY_HEARTBEAT = "wfm:telephony:ami_heartbeat"
+
+# Estados PJSIP/DeviceState do Asterisk (ast_device_state)
+DEVICE_STATE_TALKING = {"2", "3", "7", "8", "INUSE", "BUSY", "RINGINUSE", "ONHOLD"}
+DEVICE_STATE_RINGING = {"6", "RINGING"}
+DEVICE_STATE_IDLE = {"1", "NOT_INUSE", "NOTINUSE"}
+DEVICE_STATE_UNAVAILABLE = {"0", "4", "5", "UNKNOWN", "INVALID", "UNAVAILABLE"}
+
+
+def now_sp() -> datetime:
+    """Retorna datetime naive no fuso America/Sao_Paulo para compatibilidade com colunas TIMESTAMP."""
+    return datetime.now(TZ_SAO_PAULO).replace(tzinfo=None, microsecond=0)
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _stable_agent_id(ramal: str, funcionario: Optional[Funcionarios], ramal_cfg: Optional[TelefoniaRamais]) -> int:
+    if funcionario and funcionario.id:
+        return int(funcionario.id)
+    if ramal_cfg and ramal_cfg.id:
+        return int(ramal_cfg.id)
+    digits = "".join(ch for ch in str(ramal) if ch.isdigit())
+    return int(digits) if digits else 9000
+
+
+class AmiEventProcessor:
+    """Aplica eventos AMI no estado em tempo real (Redis) e persistência WFM (SQLAlchemy)."""
+
+    def __init__(
+        self,
+        redis_client: Optional[Any] = None,
+        emit_fn: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        server_name: str = "PABX_PRINCIPAL",
+    ) -> None:
+        self.redis = redis_client
+        self.emit_fn = emit_fn
+        self.server_name = server_name
+        # Cache em memória para reconciliação rápida de QueueStatus e fallback quando Redis estiver ausente
+        self._queue_members_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._queues_state: Dict[str, Dict[str, Any]] = {}
+        self._agents_state: Dict[str, Dict[str, Any]] = {}
+        self._active_calls: Dict[str, Dict[str, Any]] = {}
+        self._events_count = 0
+
+    def _emit(self, event_name: str, payload: Dict[str, Any]) -> None:
+        if self.emit_fn:
+            try:
+                self.emit_fn(event_name, payload)
+            except Exception as exc:
+                logger.warning("Falha ao emitir evento Socket.IO '%s': %s", event_name, exc)
+
+    def _save_queue_redis(self, queue_code: str, data: Dict[str, Any]) -> None:
+        self._queues_state[queue_code] = data
+        if self.redis is not None:
+            try:
+                self.redis.hset(REDIS_KEY_QUEUES, queue_code, json.dumps(data, ensure_ascii=False))
+            except Exception as exc:
+                logger.warning("Erro ao gravar fila '%s' no Redis: %s", queue_code, exc)
+
+    def _get_queue_state(self, queue_code: str) -> Dict[str, Any]:
+        if queue_code in self._queues_state:
+            return dict(self._queues_state[queue_code])
+        if self.redis is not None:
+            try:
+                raw = self.redis.hget(REDIS_KEY_QUEUES, queue_code)
+                if raw:
+                    parsed = json.loads(raw)
+                    self._queues_state[queue_code] = parsed
+                    return dict(parsed)
+            except Exception:
+                pass
+        cfg = TelefoniaFilasConfig.query.filter_by(asterisk_queue=queue_code).first()
+        display_name = cfg.nome_exibicao if cfg else queue_code
+        return {
+            "id": cfg.id if cfg else abs(hash(queue_code)) % 100000,
+            "servidor": self.server_name,
+            "codigo": queue_code,
+            "name": display_name,
+            "description": (cfg.descricao if cfg else display_name) or display_name,
+            "strategy": cfg.strategy if cfg else "rrmemory",
+            "type": "voice",
+            "timeout": cfg.timeout if cfg else 20,
+            "paused": 0,
+            "loggedInDb": 0,
+            "loggedIn": 0,
+            "available": 0,
+            "waiting": 0,
+            "talking": 0,
+            "busy": 0,
+            "inUse": 0,
+            "invalid": 0,
+            "notInUse": 0,
+            "onHold": 0,
+            "ringing": 0,
+            "ringInUse": 0,
+            "unavailable": 0,
+            "unknown": 0,
+            "abandoned": 0,
+            "answered": 0,
+            "sumBillable": 0,
+            "sumHoldTime": 0,
+            "total": 0,
+            "atualizado_em": now_sp().isoformat(),
+        }
+
+    def _save_agent_redis(self, ramal: str, data: Dict[str, Any]) -> None:
+        self._agents_state[ramal] = data
+        if self.redis is not None:
+            try:
+                self.redis.hset(REDIS_KEY_AGENTS, ramal, json.dumps(data, ensure_ascii=False))
+            except Exception as exc:
+                logger.warning("Erro ao gravar agente '%s' no Redis: %s", ramal, exc)
+
+    def _get_agent_state(self, ramal: str) -> Optional[Dict[str, Any]]:
+        if ramal in self._agents_state:
+            return dict(self._agents_state[ramal])
+        if self.redis is not None:
+            try:
+                raw = self.redis.hget(REDIS_KEY_AGENTS, ramal)
+                if raw:
+                    parsed = json.loads(raw)
+                    self._agents_state[ramal] = parsed
+                    return dict(parsed)
+            except Exception:
+                pass
+        return None
+
+    def _save_active_call(self, uniqueid: str, data: Dict[str, Any]) -> None:
+        self._active_calls[uniqueid] = data
+        if self.redis is not None:
+            try:
+                self.redis.hset(REDIS_KEY_CALLS_ACTIVE, uniqueid, json.dumps(data, ensure_ascii=False))
+            except Exception as exc:
+                logger.warning("Erro ao salvar chamada ativa '%s' no Redis: %s", uniqueid, exc)
+
+    def _remove_active_call(self, uniqueid: str) -> Optional[Dict[str, Any]]:
+        removed = self._active_calls.pop(uniqueid, None)
+        if self.redis is not None:
+            try:
+                if removed is None:
+                    raw = self.redis.hget(REDIS_KEY_CALLS_ACTIVE, uniqueid)
+                    if raw:
+                        removed = json.loads(raw)
+                self.redis.hdel(REDIS_KEY_CALLS_ACTIVE, uniqueid)
+            except Exception:
+                pass
+        return removed
+
+    def update_heartbeat(self, connected: bool, ami_host: str, ami_port: int) -> None:
+        payload = {
+            "connected": connected,
+            "server": self.server_name,
+            "ami_host": ami_host,
+            "ami_port": ami_port,
+            "events_processed": self._events_count,
+            "last_seen": now_sp().isoformat(),
+        }
+        if self.redis is not None:
+            try:
+                self.redis.set(REDIS_KEY_HEARTBEAT, json.dumps(payload), ex=25)
+            except Exception as exc:
+                logger.warning("Erro ao atualizar heartbeat AMI no Redis: %s", exc)
+
+    def _resolve_operator(self, ramal: str) -> Dict[str, Any]:
+        ramal_cfg = TelefoniaRamais.query.filter_by(ramal=ramal).first()
+        func_obj = None
+        if ramal_cfg and ramal_cfg.matricula:
+            func_obj = Funcionarios.query.filter_by(matricula=ramal_cfg.matricula).first()
+
+        agent_id = _stable_agent_id(ramal, func_obj, ramal_cfg)
+        matricula = (func_obj.matricula if func_obj else None) or (ramal_cfg.matricula if ramal_cfg else None) or ramal
+        fullname = (
+            (func_obj.nome_completo if func_obj else None)
+            or (ramal_cfg.display_name if ramal_cfg else None)
+            or f"Ramal {ramal}"
+        )
+        supervisor = (func_obj.supervisor if func_obj else None) or "Operação"
+        coordenador = (func_obj.coordenador if func_obj else None) or "Coordenação"
+        equipe = (func_obj.equipe if func_obj else None) or supervisor
+        celula = (func_obj.celula if func_obj else None) or "Atendimento"
+        canal = (func_obj.canal if func_obj else None) or "Voz WebRTC"
+        email = (func_obj.email_institucional if func_obj else None) or ""
+        queues_str = (ramal_cfg.queues if ramal_cfg else None) or (func_obj.queue if func_obj else None) or ""
+
+        return {
+            "id": agent_id,
+            "ramal": ramal,
+            "matricula": matricula,
+            "fullname": fullname,
+            "nome_completo": fullname,
+            "supervisor": supervisor,
+            "coordenador": coordenador,
+            "coordenacao": coordenador,
+            "equipe": equipe,
+            "celula": celula,
+            "canal": canal,
+            "email": email,
+            "queue": queues_str,
+            "vqs": queues_str,
+            "status_registro": ramal_cfg.status_registro if ramal_cfg else "offline",
+        }
+
+    def _build_agent_payload(
+        self,
+        ramal: str,
+        online: bool,
+        global_status: str,
+        pause_type: Optional[str] = None,
+        queues: Optional[List[str]] = None,
+        voice_status_time: Optional[int] = None,
+        current_call: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        op = self._resolve_operator(ramal)
+        existing = self._get_agent_state(ramal) or {}
+        now = now_sp()
+        now_iso = now.isoformat()
+
+        active_queues = queues if queues is not None else existing.get("activeQueues", [])
+        queue_csv = ", ".join(active_queues) if active_queues else op["queue"]
+
+        if not online:
+            atividade = "Desconectado"
+        elif global_status == "pause":
+            atividade = f"Pausa ({pause_type or 'Pausa'})"
+        elif global_status in ("busy", "talking", "ringing"):
+            atividade = "Chamando" if global_status == "ringing" else "Em Atendimento"
+        elif global_status == "acw":
+            atividade = "Pós-Chamada"
+        else:
+            atividade = "Disponível"
+
+        first_login = existing.get("firstLoginAt") if online else None
+        if online and not first_login:
+            first_login = now_iso
+
+        last_login = existing.get("lastLoginAt") if online else existing.get("lastLoginAt")
+        if online and not existing.get("online"):
+            last_login = now_iso
+
+        last_idle = existing.get("lastIdleAt")
+        if online and global_status == "idle" and existing.get("globalStatus") != "idle":
+            last_idle = now_iso
+
+        last_pause = existing.get("lastPauseAt")
+        if online and global_status == "pause" and existing.get("globalStatus") != "pause":
+            last_pause = now_iso
+        elif global_status != "pause":
+            last_pause = None
+
+        if voice_status_time is None:
+            voice_status_time = existing.get("voiceStatusTime", 0) if global_status in ("busy", "talking", "ringing") else 0
+
+        return {
+            **op,
+            "queue": queue_csv,
+            "vqs": queue_csv,
+            "activeQueues": active_queues,
+            "servidor": self.server_name,
+            "status_cadastral": "ATIVO",
+            "status": "Online" if online else "Offline",
+            "state": "available" if (online and global_status == "idle") else global_status,
+            "online": online,
+            "globalStatus": global_status if online else "offline",
+            "pauseType": pause_type if (online and global_status == "pause") else None,
+            "atividade_atual": atividade,
+            "firstLoginAt": first_login,
+            "lastLoginAt": last_login,
+            "lastIdleAt": last_idle or now_iso,
+            "lastPauseAt": last_pause,
+            "voiceStatusTime": voice_status_time or 0,
+            "chatStatusTime": 0,
+            "openchannelCapacity": 0,
+            "openchannelCurrentCapacity": 0,
+            "openchannelPause": False,
+            "chatCurrentCapacity": 0,
+            "currentCallId": current_call.get("uniqueid") if current_call else None,
+            "currentCallerNum": current_call.get("calleridnum") if current_call else None,
+            "atualizado_em": now_iso,
+        }
+
+    def _open_login_if_needed(self, op: Dict[str, Any], ts: datetime) -> None:
+        aberta = (
+            HistoricoLogin.query.filter_by(
+                id_agente=op["id"],
+                servidor=self.server_name,
+                logout_at=None,
+            )
+            .order_by(HistoricoLogin.id.desc())
+            .first()
+        )
+        if not aberta:
+            db.session.add(
+                HistoricoLogin(
+                    id_agente=op["id"],
+                    servidor=self.server_name,
+                    fullname=op["fullname"],
+                    email=op["email"],
+                    matricula=op["matricula"],
+                    supervisor=op["supervisor"],
+                    coordenador=op["coordenador"],
+                    login_at=ts,
+                    last_login_api=ts,
+                )
+            )
+
+    def _close_login(self, op: Dict[str, Any], ts: datetime) -> None:
+        abertas = HistoricoLogin.query.filter_by(
+            id_agente=op["id"],
+            servidor=self.server_name,
+            logout_at=None,
+        ).all()
+        for sess in abertas:
+            sess.logout_at = ts
+
+    def _transition_timeline(
+        self,
+        op: Dict[str, Any],
+        new_status: str,
+        ts: datetime,
+        tipo_pausa: Optional[str] = None,
+        motivo_pausa: Optional[str] = None,
+        close_only: bool = False,
+    ) -> None:
+        abertas = HistoricoEstadosTimeline.query.filter_by(
+            id_agente=op["id"],
+            servidor=self.server_name,
+            fim_estado=None,
+        ).all()
+        for row in abertas:
+            if (
+                not close_only
+                and row.status_geral == new_status
+                and (row.tipo_pausa or "") == (tipo_pausa or "")
+            ):
+                return
+            row.fim_estado = ts
+            row.duracao_segundos = max(0, int((ts - row.inicio_estado).total_seconds()))
+
+        if close_only:
+            return
+
+        db.session.add(
+            HistoricoEstadosTimeline(
+                id_agente=op["id"],
+                fullname=op["fullname"],
+                matricula=op["matricula"],
+                servidor=self.server_name,
+                status_geral=new_status,
+                tipo_pausa=tipo_pausa,
+                motivo_pausa=motivo_pausa,
+                inicio_estado=ts,
+            )
+        )
+
+    def _persist_queue_snapshot(self, queue_code: str, data: Dict[str, Any]) -> None:
+        cfg = TelefoniaFilasConfig.query.filter_by(asterisk_queue=queue_code).first()
+        fila_id = cfg.id if cfg else data.get("id") or (abs(hash(queue_code)) % 100000)
+
+        row = FilasTelefonia.query.filter_by(id=fila_id, servidor=self.server_name).first()
+        if not row:
+            row = FilasTelefonia(
+                id=fila_id,
+                servidor=self.server_name,
+                name=data.get("name") or queue_code,
+                description=data.get("description") or queue_code,
+            )
+            db.session.add(row)
+
+        row.name = data.get("name") or queue_code
+        row.description = data.get("description") or row.name
+        row.strategy = data.get("strategy") or row.strategy
+        row.type = data.get("type") or "voice"
+        row.timeout = _to_int(data.get("timeout"), 20)
+        row.paused = _to_int(data.get("paused"))
+        row.loggedindb = _to_int(data.get("loggedInDb"))
+        row.loggedin = _to_int(data.get("loggedIn"))
+        row.available = _to_int(data.get("available"))
+        row.waiting = _to_int(data.get("waiting"))
+        row.talking = _to_int(data.get("talking"))
+        row.busy = _to_int(data.get("busy"))
+        row.inuse = _to_int(data.get("inUse"))
+        row.notinuse = _to_int(data.get("notInUse"))
+        row.unavailable = _to_int(data.get("unavailable"))
+        row.abandoned = _to_int(data.get("abandoned"))
+        row.answered = _to_int(data.get("answered"))
+        row.sumbillable = _to_int(data.get("sumBillable"))
+        row.sumholdtime = _to_int(data.get("sumHoldTime"))
+        row.total = _to_int(data.get("total"))
+        row.atualizado_em = now_sp()
+
+    def process_event(self, event: Dict[str, str]) -> None:
+        """Processa um único pacote Event recebido da AMI."""
+        evt_name = (event.get("Event") or "").strip()
+        if not evt_name:
+            return
+
+        self._events_count += 1
+        handler = {
+            "ContactStatus": self._on_contact_status,
+            "PeerStatus": self._on_peer_status,
+            "QueueMemberAdded": self._on_queue_member_added,
+            "QueueMemberRemoved": self._on_queue_member_removed,
+            "QueueMemberPause": self._on_queue_member_pause,
+            "QueueMemberStatus": self._on_queue_member_status,
+            "QueueCallerJoin": self._on_queue_caller_join,
+            "QueueCallerLeave": self._on_queue_caller_leave,
+            "AgentCalled": self._on_agent_called,
+            "AgentConnect": self._on_agent_connect,
+            "AgentComplete": self._on_agent_complete,
+            "QueueCallerAbandon": self._on_queue_caller_abandon,
+            "QueueParams": self._on_queue_params,
+            "QueueMember": self._on_queue_member,
+            "QueueStatusComplete": self._on_queue_status_complete,
+        }.get(evt_name)
+
+        if not handler:
+            return
+
+        try:
+            handler(event)
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.exception("Erro ao processar evento AMI '%s': %s", evt_name, exc)
+
+    def _on_contact_status(self, event: Dict[str, str]) -> None:
+        ramal = extract_ramal_from_interface(event.get("AOR") or event.get("EndpointName") or event.get("URI"))
+        if not ramal:
+            return
+        status_raw = (event.get("ContactStatus") or "").strip().lower()
+        if status_raw in ("reachable", "created", "updated"):
+            reg_status = "registered"
+        elif status_raw in ("unreachable", "nonqualified"):
+            reg_status = "unavailable"
+        elif status_raw in ("removed", "expired"):
+            reg_status = "offline"
+        else:
+            return
+
+        ramal_cfg = TelefoniaRamais.query.filter_by(ramal=ramal).first()
+        if ramal_cfg:
+            ramal_cfg.status_registro = reg_status
+            if reg_status == "registered":
+                ramal_cfg.ultimo_registro_em = now_sp()
+                uri = event.get("URI") or ""
+                if "@" in uri:
+                    host_part = uri.split("@", 1)[1].split(":", 1)[0].split(";", 1)[0]
+                    ramal_cfg.ultimo_ip = host_part[:64]
+
+        agent = self._get_agent_state(ramal)
+        if agent:
+            agent["status_registro"] = reg_status
+            self._save_agent_redis(ramal, agent)
+            self._emit("agent_status_change", agent)
+
+    def _on_peer_status(self, event: Dict[str, str]) -> None:
+        ramal = extract_ramal_from_interface(event.get("Peer"))
+        if not ramal:
+            return
+        peer_status = (event.get("PeerStatus") or "").strip().lower()
+        reg_status = "registered" if peer_status in ("registered", "reachable") else "offline"
+        ramal_cfg = TelefoniaRamais.query.filter_by(ramal=ramal).first()
+        if ramal_cfg:
+            ramal_cfg.status_registro = reg_status
+            if reg_status == "registered":
+                ramal_cfg.ultimo_registro_em = now_sp()
+
+    def _on_queue_member_added(self, event: Dict[str, str]) -> None:
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("StateInterface") or event.get("MemberName"))
+        if not queue_code or not ramal:
+            return
+
+        paused = str(event.get("Paused", "0")).strip() in ("1", "true", "True")
+        reason = (event.get("PausedReason") or event.get("Reason") or "").strip() or None
+        ts = now_sp()
+        op = self._resolve_operator(ramal)
+
+        existing = self._get_agent_state(ramal) or {}
+        queues = list(existing.get("activeQueues") or [])
+        if queue_code not in queues:
+            queues.append(queue_code)
+
+        global_status = "pause" if paused else "idle"
+        self._open_login_if_needed(op, ts)
+        self._transition_timeline(op, global_status, ts, tipo_pausa=reason, motivo_pausa=reason)
+
+        agent_payload = self._build_agent_payload(
+            ramal=ramal,
+            online=True,
+            global_status=global_status,
+            pause_type=reason,
+            queues=queues,
+        )
+        self._save_agent_redis(ramal, agent_payload)
+        self._recompute_queue_counters(queue_code)
+        self._emit("agent_status_change", agent_payload)
+
+    def _on_queue_member_removed(self, event: Dict[str, str]) -> None:
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("StateInterface") or event.get("MemberName"))
+        if not queue_code or not ramal:
+            return
+
+        ts = now_sp()
+        op = self._resolve_operator(ramal)
+        existing = self._get_agent_state(ramal) or {}
+        queues = [q for q in (existing.get("activeQueues") or []) if q != queue_code]
+
+        if queues:
+            agent_payload = self._build_agent_payload(
+                ramal=ramal,
+                online=True,
+                global_status=existing.get("globalStatus") or "idle",
+                pause_type=existing.get("pauseType"),
+                queues=queues,
+            )
+        else:
+            self._transition_timeline(op, "offline", ts, close_only=True)
+            self._close_login(op, ts)
+            agent_payload = self._build_agent_payload(
+                ramal=ramal,
+                online=False,
+                global_status="offline",
+                pause_type=None,
+                queues=[],
+            )
+
+        self._save_agent_redis(ramal, agent_payload)
+        self._recompute_queue_counters(queue_code)
+        self._emit("agent_status_change", agent_payload)
+
+    def _on_queue_member_pause(self, event: Dict[str, str]) -> None:
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("StateInterface") or event.get("MemberName"))
+        if not ramal:
+            return
+
+        paused = str(event.get("Paused", "0")).strip() in ("1", "true", "True")
+        reason = (event.get("PausedReason") or event.get("Reason") or "").strip() or ("Pausa" if paused else None)
+        ts = now_sp()
+        op = self._resolve_operator(ramal)
+
+        existing = self._get_agent_state(ramal) or {}
+        queues = list(existing.get("activeQueues") or [])
+        if queue_code and queue_code not in queues:
+            queues.append(queue_code)
+
+        if paused:
+            self._open_login_if_needed(op, ts)
+            self._transition_timeline(op, "pause", ts, tipo_pausa=reason, motivo_pausa=reason)
+            agent_payload = self._build_agent_payload(
+                ramal=ramal,
+                online=True,
+                global_status="pause",
+                pause_type=reason,
+                queues=queues,
+            )
+        else:
+            self._transition_timeline(op, "idle", ts)
+            agent_payload = self._build_agent_payload(
+                ramal=ramal,
+                online=True,
+                global_status="idle",
+                pause_type=None,
+                queues=queues,
+            )
+
+        self._save_agent_redis(ramal, agent_payload)
+        for q_code in queues or ([queue_code] if queue_code else []):
+            self._recompute_queue_counters(q_code)
+        self._emit("agent_status_change", agent_payload)
+
+    def _on_queue_member_status(self, event: Dict[str, str]) -> None:
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("StateInterface") or event.get("MemberName"))
+        if not ramal:
+            return
+
+        dev_status = str(event.get("Status") or "").strip().upper()
+        paused = str(event.get("Paused", "0")).strip() in ("1", "true", "True")
+        reason = (event.get("PausedReason") or event.get("Reason") or "").strip() or None
+        existing = self._get_agent_state(ramal) or {}
+        queues = list(existing.get("activeQueues") or [])
+        if queue_code and queue_code not in queues:
+            queues.append(queue_code)
+
+        if dev_status in DEVICE_STATE_TALKING:
+            global_status = "busy"
+            voice_ts = existing.get("voiceStatusTime") or int(now_sp().timestamp() * 1000)
+        elif dev_status in DEVICE_STATE_RINGING:
+            global_status = "ringing"
+            voice_ts = existing.get("voiceStatusTime") or int(now_sp().timestamp() * 1000)
+        elif paused:
+            global_status = "pause"
+            voice_ts = 0
+        elif dev_status in DEVICE_STATE_IDLE:
+            global_status = "idle"
+            voice_ts = 0
+        else:
+            global_status = existing.get("globalStatus") or "idle"
+            voice_ts = existing.get("voiceStatusTime") or 0
+
+        agent_payload = self._build_agent_payload(
+            ramal=ramal,
+            online=True,
+            global_status=global_status,
+            pause_type=reason if global_status == "pause" else None,
+            queues=queues,
+            voice_status_time=voice_ts,
+        )
+        self._save_agent_redis(ramal, agent_payload)
+        if queue_code:
+            self._recompute_queue_counters(queue_code)
+        self._emit("agent_status_change", agent_payload)
+
+    def _on_queue_caller_join(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        queue_code = (event.get("Queue") or "").strip()
+        if not uniqueid or not queue_code:
+            return
+
+        ts = now_sp()
+        caller_num = (event.get("CallerIDNum") or "").strip()
+        caller_name = (event.get("CallerIDName") or "").strip()
+        position = _to_int(event.get("Position"), 1)
+        count = _to_int(event.get("Count"), 1)
+
+        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        if not call_row:
+            call_row = CallsReport(
+                uniqueid=uniqueid,
+                linkedid=event.get("Linkedid") or uniqueid,
+                type="inbound",
+                calleridnum=caller_num,
+                calleridname=caller_name,
+                queue=queue_code,
+                queuecallerjoinat=ts,
+                position=position,
+                originalposition=position,
+                count=count,
+                channel=event.get("Channel"),
+                context=event.get("Context"),
+                exten=event.get("Exten"),
+                assigned=False,
+                queuecallerabandon=False,
+                queuecallercomplete=False,
+                queuecallerexit=False,
+                createdat=ts,
+                updatedat=ts,
+            )
+            db.session.add(call_row)
+        else:
+            call_row.queue = queue_code
+            call_row.queuecallerjoinat = call_row.queuecallerjoinat or ts
+            call_row.position = position
+            call_row.updatedat = ts
+
+        active_call = {
+            "uniqueid": uniqueid,
+            "linkedid": event.get("Linkedid") or uniqueid,
+            "queue": queue_code,
+            "calleridnum": caller_num,
+            "calleridname": caller_name,
+            "channel": event.get("Channel"),
+            "position": position,
+            "status": "waiting",
+            "joined_at": ts.isoformat(),
+        }
+        self._save_active_call(uniqueid, active_call)
+
+        q_state = self._get_queue_state(queue_code)
+        q_state["waiting"] = max(_to_int(q_state.get("waiting")) + 1, count)
+        q_state["atualizado_em"] = ts.isoformat()
+        self._save_queue_redis(queue_code, q_state)
+        self._persist_queue_snapshot(queue_code, q_state)
+
+        self._emit("queue_update", {"type": "telephony", "servidor": self.server_name, "queue": queue_code, "data": q_state})
+        self._emit("call_event", {"event": "joined", **active_call})
+
+    def _on_agent_called(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("DestChannel") or event.get("MemberName"))
+        if not ramal:
+            return
+
+        payload = {
+            "event": "ringing",
+            "uniqueid": uniqueid,
+            "queue": queue_code,
+            "ramal": ramal,
+            "calleridnum": (event.get("CallerIDNum") or "").strip(),
+            "calleridname": (event.get("CallerIDName") or "").strip(),
+            "timestamp": now_sp().isoformat(),
+        }
+        self._emit("call_event", payload)
+
+    def _on_agent_connect(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("MemberName") or event.get("DestChannel"))
+        if not uniqueid or not ramal:
+            return
+
+        ts = now_sp()
+        hold_time = _to_int(event.get("HoldTime"), 0)
+        op = self._resolve_operator(ramal)
+
+        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        if not call_row:
+            call_row = CallsReport(
+                uniqueid=uniqueid,
+                linkedid=event.get("Linkedid") or uniqueid,
+                type="inbound",
+                calleridnum=event.get("CallerIDNum"),
+                calleridname=event.get("CallerIDName"),
+                queue=queue_code,
+                queuecallerjoinat=ts - timedelta(seconds=hold_time),
+                createdat=ts,
+            )
+            db.session.add(call_row)
+
+        call_row.queuecallerleaveat = ts
+        call_row.holdtime = hold_time
+        call_row.assigned = True
+        call_row.lastassignedto = op["matricula"]
+        call_row.connectedlinenum = ramal
+        call_row.connectedlinename = op["fullname"]
+        call_row.disposition = "ANSWERED"
+        call_row.updatedat = ts
+
+        self._open_login_if_needed(op, ts)
+        self._transition_timeline(op, "talking", ts, motivo_pausa=queue_code)
+
+        active_call = {
+            "uniqueid": uniqueid,
+            "queue": queue_code,
+            "ramal": ramal,
+            "matricula": op["matricula"],
+            "calleridnum": call_row.calleridnum,
+            "calleridname": call_row.calleridname,
+            "status": "talking",
+            "holdtime": hold_time,
+            "answered_at": ts.isoformat(),
+        }
+        self._save_active_call(uniqueid, active_call)
+
+        existing = self._get_agent_state(ramal) or {}
+        queues = list(existing.get("activeQueues") or [])
+        if queue_code and queue_code not in queues:
+            queues.append(queue_code)
+
+        agent_payload = self._build_agent_payload(
+            ramal=ramal,
+            online=True,
+            global_status="busy",
+            queues=queues,
+            voice_status_time=int(ts.timestamp() * 1000),
+            current_call=active_call,
+        )
+        self._save_agent_redis(ramal, agent_payload)
+
+        if queue_code:
+            q_state = self._get_queue_state(queue_code)
+            q_state["waiting"] = max(0, _to_int(q_state.get("waiting")) - 1)
+            q_state["atualizado_em"] = ts.isoformat()
+            self._save_queue_redis(queue_code, q_state)
+            self._recompute_queue_counters(queue_code)
+
+        self._emit("agent_status_change", agent_payload)
+        self._emit("call_event", {"event": "connected", **active_call})
+
+    def _on_agent_complete(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("MemberName"))
+        if not uniqueid:
+            return
+
+        ts = now_sp()
+        hold_time = _to_int(event.get("HoldTime"), 0)
+        talk_time = _to_int(event.get("TalkTime"), 0)
+        reason = (event.get("Reason") or "").strip().lower()
+
+        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        if call_row:
+            call_row.queuecallercomplete = True
+            call_row.queuecallercompleteat = ts
+            if call_row.holdtime is None:
+                call_row.holdtime = hold_time
+            if call_row.queuecallerleaveat is None:
+                call_row.queuecallerleaveat = ts - timedelta(seconds=talk_time)
+            call_row.assigned = True
+            call_row.disposition = "ANSWERED"
+            if reason == "transfer":
+                call_row.transfer = True
+                call_row.transfertype = "TRANSFER"
+            call_row.updatedat = ts
+
+        self._remove_active_call(uniqueid)
+
+        if ramal:
+            op = self._resolve_operator(ramal)
+            self._transition_timeline(op, "idle", ts)
+            existing = self._get_agent_state(ramal) or {}
+            queues = list(existing.get("activeQueues") or [])
+            agent_payload = self._build_agent_payload(
+                ramal=ramal,
+                online=True,
+                global_status="idle",
+                queues=queues,
+                voice_status_time=0,
+                current_call=None,
+            )
+            self._save_agent_redis(ramal, agent_payload)
+            self._emit("agent_status_change", agent_payload)
+
+        if queue_code:
+            q_state = self._get_queue_state(queue_code)
+            q_state["answered"] = _to_int(q_state.get("answered")) + 1
+            q_state["total"] = _to_int(q_state.get("answered")) + _to_int(q_state.get("abandoned"))
+            q_state["sumBillable"] = _to_int(q_state.get("sumBillable")) + talk_time
+            q_state["sumHoldTime"] = _to_int(q_state.get("sumHoldTime")) + hold_time
+            q_state["atualizado_em"] = ts.isoformat()
+            self._save_queue_redis(queue_code, q_state)
+            self._recompute_queue_counters(queue_code)
+
+        self._emit(
+            "call_event",
+            {
+                "event": "completed",
+                "uniqueid": uniqueid,
+                "queue": queue_code,
+                "ramal": ramal,
+                "talktime": talk_time,
+                "holdtime": hold_time,
+                "timestamp": ts.isoformat(),
+            },
+        )
+
+    def _on_queue_caller_abandon(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        queue_code = (event.get("Queue") or "").strip()
+        if not uniqueid or not queue_code:
+            return
+
+        ts = now_sp()
+        hold_time = _to_int(event.get("HoldTime"), 0)
+        position = _to_int(event.get("Position"), 1)
+        orig_pos = _to_int(event.get("OriginalPosition"), position)
+
+        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        if not call_row:
+            call_row = CallsReport(
+                uniqueid=uniqueid,
+                linkedid=event.get("Linkedid") or uniqueid,
+                type="inbound",
+                calleridnum=event.get("CallerIDNum"),
+                calleridname=event.get("CallerIDName"),
+                queue=queue_code,
+                queuecallerjoinat=ts - timedelta(seconds=hold_time),
+                originalposition=orig_pos,
+                createdat=ts,
+            )
+            db.session.add(call_row)
+
+        call_row.queuecallerabandon = True
+        call_row.queuecallerabandonat = ts
+        call_row.queuecallerleaveat = ts
+        call_row.queuecallerexit = True
+        call_row.queuecallerexitat = ts
+        call_row.queuecallerexitreason = "ABANDONED"
+        call_row.position = position
+        call_row.holdtime = hold_time
+        call_row.assigned = False
+        call_row.disposition = "ABANDONED"
+        call_row.updatedat = ts
+
+        self._remove_active_call(uniqueid)
+
+        q_state = self._get_queue_state(queue_code)
+        q_state["waiting"] = max(0, _to_int(q_state.get("waiting")) - 1)
+        q_state["abandoned"] = _to_int(q_state.get("abandoned")) + 1
+        q_state["total"] = _to_int(q_state.get("answered")) + _to_int(q_state.get("abandoned"))
+        q_state["sumHoldTime"] = _to_int(q_state.get("sumHoldTime")) + hold_time
+        q_state["atualizado_em"] = ts.isoformat()
+        self._save_queue_redis(queue_code, q_state)
+        self._persist_queue_snapshot(queue_code, q_state)
+
+        self._emit("queue_update", {"type": "telephony", "servidor": self.server_name, "queue": queue_code, "data": q_state})
+        self._emit(
+            "call_event",
+            {
+                "event": "abandoned",
+                "uniqueid": uniqueid,
+                "queue": queue_code,
+                "holdtime": hold_time,
+                "timestamp": ts.isoformat(),
+            },
+        )
+
+    def _on_queue_caller_leave(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        queue_code = (event.get("Queue") or "").strip()
+        if not queue_code:
+            return
+        if uniqueid:
+            self._remove_active_call(uniqueid)
+
+        q_state = self._get_queue_state(queue_code)
+        q_state["waiting"] = _to_int(event.get("Count"), max(0, _to_int(q_state.get("waiting")) - 1))
+        q_state["atualizado_em"] = now_sp().isoformat()
+        self._save_queue_redis(queue_code, q_state)
+        self._persist_queue_snapshot(queue_code, q_state)
+        self._emit("queue_update", {"type": "telephony", "servidor": self.server_name, "queue": queue_code, "data": q_state})
+
+    def _on_queue_params(self, event: Dict[str, str]) -> None:
+        queue_code = (event.get("Queue") or "").strip()
+        if not queue_code or queue_code == "default":
+            return
+
+        self._queue_members_snapshot[queue_code] = {}
+        q_state = self._get_queue_state(queue_code)
+        completed = _to_int(event.get("Completed"), q_state.get("answered", 0))
+        abandoned = _to_int(event.get("Abandoned"), q_state.get("abandoned", 0))
+        q_state["strategy"] = event.get("Strategy") or q_state.get("strategy") or "rrmemory"
+        q_state["waiting"] = _to_int(event.get("Calls"), 0)
+        q_state["answered"] = max(_to_int(q_state.get("answered")), completed)
+        q_state["abandoned"] = max(_to_int(q_state.get("abandoned")), abandoned)
+        q_state["total"] = q_state["answered"] + q_state["abandoned"]
+        q_state["atualizado_em"] = now_sp().isoformat()
+        self._save_queue_redis(queue_code, q_state)
+
+    def _on_queue_member(self, event: Dict[str, str]) -> None:
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("StateInterface") or event.get("Location") or event.get("Name"))
+        if not queue_code or not ramal or queue_code == "default":
+            return
+
+        paused = str(event.get("Paused", "0")).strip() in ("1", "true", "True")
+        dev_status = str(event.get("Status") or "1").strip().upper()
+        reason = (event.get("PausedReason") or "").strip() or None
+
+        bucket = self._queue_members_snapshot.setdefault(queue_code, {})
+        bucket[ramal] = {
+            "ramal": ramal,
+            "paused": paused,
+            "reason": reason,
+            "dev_status": dev_status,
+        }
+
+    def _on_queue_status_complete(self, event: Dict[str, str]) -> None:
+        ts = now_sp()
+        ramal_queues: Dict[str, List[str]] = {}
+        ramal_meta: Dict[str, Dict[str, Any]] = {}
+
+        for queue_code, members in self._queue_members_snapshot.items():
+            q_state = self._get_queue_state(queue_code)
+            logged_in = len(members)
+            paused_count = 0
+            talking_count = 0
+            available_count = 0
+            unavailable_count = 0
+
+            for ramal, info in members.items():
+                ramal_queues.setdefault(ramal, []).append(queue_code)
+                ramal_meta[ramal] = info
+                if info["dev_status"] in DEVICE_STATE_TALKING or info["dev_status"] in DEVICE_STATE_RINGING:
+                    talking_count += 1
+                elif info["paused"]:
+                    paused_count += 1
+                elif info["dev_status"] in DEVICE_STATE_UNAVAILABLE:
+                    unavailable_count += 1
+                    available_count += 1
+                else:
+                    available_count += 1
+
+            q_state["loggedIn"] = logged_in
+            q_state["loggedInDb"] = logged_in
+            q_state["paused"] = paused_count
+            q_state["talking"] = talking_count
+            q_state["busy"] = talking_count
+            q_state["inUse"] = talking_count
+            q_state["available"] = available_count
+            q_state["notInUse"] = available_count
+            q_state["unavailable"] = unavailable_count
+            q_state["atualizado_em"] = ts.isoformat()
+
+            self._save_queue_redis(queue_code, q_state)
+            self._persist_queue_snapshot(queue_code, q_state)
+            self._emit("queue_update", {"type": "telephony", "servidor": self.server_name, "queue": queue_code, "data": q_state})
+
+        # Atualiza estado agregado dos agentes ativos vistos no QueueStatus
+        for ramal, queues in ramal_queues.items():
+            info = ramal_meta[ramal]
+            if info["dev_status"] in DEVICE_STATE_TALKING:
+                st = "busy"
+            elif info["dev_status"] in DEVICE_STATE_RINGING:
+                st = "ringing"
+            elif info["paused"]:
+                st = "pause"
+            else:
+                st = "idle"
+            agent_payload = self._build_agent_payload(
+                ramal=ramal,
+                online=True,
+                global_status=st,
+                pause_type=info["reason"],
+                queues=queues,
+            )
+            self._save_agent_redis(ramal, agent_payload)
+
+        # Marca como offline agentes que estavam online mas não constam mais no QueueStatus
+        for ramal, prev_agent in list(self._agents_state.items()):
+            if prev_agent.get("online") and ramal not in ramal_queues:
+                op = self._resolve_operator(ramal)
+                self._transition_timeline(op, "offline", ts, close_only=True)
+                self._close_login(op, ts)
+                offline_payload = self._build_agent_payload(
+                    ramal=ramal,
+                    online=False,
+                    global_status="offline",
+                    pause_type=None,
+                    queues=[],
+                )
+                self._save_agent_redis(ramal, offline_payload)
+                self._emit("agent_status_change", offline_payload)
+
+    def _recompute_queue_counters(self, queue_code: str) -> None:
+        if not queue_code:
+            return
+        agents_in_queue = []
+        for agent in self._agents_state.values():
+            if not agent.get("online"):
+                continue
+            if queue_code in (agent.get("activeQueues") or []):
+                agents_in_queue.append(agent)
+
+        q_state = self._get_queue_state(queue_code)
+        logged = len(agents_in_queue)
+        paused = sum(1 for a in agents_in_queue if a.get("globalStatus") == "pause")
+        talking = sum(1 for a in agents_in_queue if a.get("globalStatus") in ("busy", "talking", "ringing"))
+        available = max(0, logged - paused - talking)
+
+        q_state["loggedIn"] = logged
+        q_state["loggedInDb"] = logged
+        q_state["paused"] = paused
+        q_state["talking"] = talking
+        q_state["busy"] = talking
+        q_state["inUse"] = talking
+        q_state["available"] = available
+        q_state["notInUse"] = available
+        q_state["atualizado_em"] = now_sp().isoformat()
+
+        self._save_queue_redis(queue_code, q_state)
+        self._persist_queue_snapshot(queue_code, q_state)
+        self._emit("queue_update", {"type": "telephony", "servidor": self.server_name, "queue": queue_code, "data": q_state})
+
+    def persist_intraday_snapshot(self) -> int:
+        """Persiste o retrato atual das filas na tabela unificada telefonia_curvas_intraday."""
+        now = now_sp()
+        data_coleta = now.date()
+        hora_coleta = now.time().replace(second=0, microsecond=0)
+        saved = 0
+
+        for queue_code, q_state in self._queues_state.items():
+            row = TelefoniaCurvasIntraday.query.filter_by(
+                queue_codigo=queue_code,
+                Data_Coleta=data_coleta,
+                Hora_Coleta=hora_coleta,
+            ).first()
+            if not row:
+                row = TelefoniaCurvasIntraday(
+                    queue_codigo=queue_code,
+                    servidor=self.server_name,
+                    Data_Coleta=data_coleta,
+                    Hora_Coleta=hora_coleta,
+                )
+                db.session.add(row)
+
+            row.Data_Hora_Completa = now
+            row.strategy = q_state.get("strategy")
+            row.id_fila = _to_int(q_state.get("id"))
+            row.name = q_state.get("name") or queue_code
+            row.type = q_state.get("type") or "voice"
+            row.timeout = _to_int(q_state.get("timeout"), 20)
+            row.description = q_state.get("description") or row.name
+            row.paused = _to_int(q_state.get("paused"))
+            row.loggedInDb = _to_int(q_state.get("loggedInDb"))
+            row.loggedIn = _to_int(q_state.get("loggedIn"))
+            row.available = _to_int(q_state.get("available"))
+            row.waiting = _to_int(q_state.get("waiting"))
+            row.talking = _to_int(q_state.get("talking"))
+            row.busy = _to_int(q_state.get("busy"))
+            row.inUse = _to_int(q_state.get("inUse"))
+            row.notInUse = _to_int(q_state.get("notInUse"))
+            row.unavailable = _to_int(q_state.get("unavailable"))
+            row.abandoned = _to_int(q_state.get("abandoned"))
+            row.answered = _to_int(q_state.get("answered"))
+            row.sumBillable = _to_int(q_state.get("sumBillable"))
+            row.sumHoldTime = _to_int(q_state.get("sumHoldTime"))
+            row.total = _to_int(q_state.get("total"))
+            saved += 1
+
+        if saved:
+            db.session.commit()
+        return saved

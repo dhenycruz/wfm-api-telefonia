@@ -1,7 +1,9 @@
 import time
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
+from config import Config
 from database.models import FilasTelefonia, FilasMultimeios, FilasChat
 from services.service import Service
+from services.telephony_service import get_live_queues
 from utils.cache import simple_cache
 
 # Cria um Blueprint para as rotas relacionadas a filas
@@ -77,8 +79,17 @@ def _apply_openchannel_live_pulse(dados: list) -> list:
     return pulsed
 
 
+@fila_bp.route('/filas-telefonia', methods=['GET'])
+def obter_filas_telefonia_canonico():
+    servidor = request.args.get('servidor')
+    return jsonify(get_live_queues(servidor=servidor)), 200
+
+
 @fila_bp.route('/filas-telefonia-mds', methods=['GET'])
 def obter_fila_telefonia_mds():
+    if Config.TELEPHONY_PROVIDER == 'asterisk':
+        return jsonify(get_live_queues()), 200
+
     cached = simple_cache.get('filas_telefonia_mds')
     if cached is None:
         filas = FilasTelefonia.query.filter_by(servidor='MDS').all()
@@ -107,9 +118,12 @@ def obter_fila_chat_mds():
     return jsonify(dados)
 
 
-# FILAS MESP 
+# FILAS MESP (mantida por compatibilidade; no modo asterisk retorna lista vazia para evitar duplicação)
 @fila_bp.route('/filas-telefonia-mesp', methods=['GET'])
 def obter_fila_telefonia_mesp():
+    if Config.TELEPHONY_PROVIDER == 'asterisk':
+        return jsonify([]), 200
+
     cached = simple_cache.get('filas_telefonia_mesp')
     if cached is None:
         filas = FilasTelefonia.query.filter_by(servidor='MESP').all()

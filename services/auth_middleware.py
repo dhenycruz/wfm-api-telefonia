@@ -12,6 +12,7 @@ PUBLIC_ENDPOINTS = {
     'auth_bp.login_simples',
     'auth_bp.login_externo_melhorado',
     'auth_bp.primeiro_acesso',
+    'telefonia_bp.telefonia_health',
     # Consumida pelos coletores internos de estados e login/logout.
     'agents_bp.get_usuarios_por_supervisor_teste',
     # Logout faz a própria validação para permanecer idempotente após encerrar.

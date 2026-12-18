@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export ASTERISK_HTTP_PORT="${ASTERISK_HTTP_PORT:-8088}"
+export ASTERISK_AMI_PORT="${ASTERISK_AMI_PORT:-5038}"
+export ASTERISK_AMI_USER="${ASTERISK_AMI_USER:-wfm_ami}"
+export ASTERISK_AMI_SECRET="${ASTERISK_AMI_SECRET:-troque_esta_senha_ami}"
+export ASTERISK_SIP_DEFAULT_SECRET="${ASTERISK_SIP_DEFAULT_SECRET:-AvlisSip2026!}"
+export ASTERISK_LOCAL_NET="${ASTERISK_LOCAL_NET:-192.168.0.0/16}"
+
+# rtp.conf espera host:porta sem prefixo "stun:"
+RAW_STUN="${ASTERISK_STUN_URL:-stun.l.google.com:19302}"
+export ASTERISK_STUN_HOSTPORT="${RAW_STUN#stun:}"
+
+# Linhas de NAT opcionais (preencher somente em produção atrás de NAT público / VPS)
+if [ -n "${ASTERISK_EXTERNAL_IP:-}" ]; then
+    export ASTERISK_NAT_BLOCK="external_media_address=${ASTERISK_EXTERNAL_IP}
+external_signaling_address=${ASTERISK_EXTERNAL_IP}
+local_net=${ASTERISK_LOCAL_NET}
+local_net=127.0.0.0/8
+local_net=100.64.0.0/10"
+else
+    export ASTERISK_NAT_BLOCK="; NAT externo desativado para testes em LAN/Tailscale"
+fi
+
+mkdir -p /var/run/asterisk /etc/asterisk/keys /var/spool/asterisk/monitor /var/log/asterisk
+
+# Gera certificados DTLS autoassinados caso não existam (exigido pelo WebRTC)
+if [ ! -f /etc/asterisk/keys/asterisk.crt ] || [ ! -f /etc/asterisk/keys/asterisk.key ]; then
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout /etc/asterisk/keys/asterisk.key \
+        -out /etc/asterisk/keys/asterisk.crt \
+        -days 3650 \
+        -subj "/CN=${ASTERISK_SIP_DOMAIN:-avlis-pbx.local}" >/dev/null 2>&1
+    cat /etc/asterisk/keys/asterisk.crt /etc/asterisk/keys/asterisk.key > /etc/asterisk/keys/asterisk.pem
+fi
+
+# Lista explícita de variáveis evita substituir ${EXTEN} e ${CALLERID(...)} no dialplan
+SUBST_VARS='${ASTERISK_HTTP_PORT} ${ASTERISK_AMI_PORT} ${ASTERISK_AMI_USER} ${ASTERISK_AMI_SECRET} ${ASTERISK_SIP_DEFAULT_SECRET} ${ASTERISK_STUN_HOSTPORT} ${ASTERISK_NAT_BLOCK}'
+
+for tmpl in http.conf.tmpl rtp.conf.tmpl manager.conf.tmpl pjsip.conf.tmpl; do
+    out="/etc/asterisk/${tmpl%.tmpl}"
+    envsubst "${SUBST_VARS}" < "/etc/asterisk/templates/${tmpl}" > "${out}"
+done
+
+cp /etc/asterisk/templates/queues.conf.tmpl /etc/asterisk/queues.conf
+cp /etc/asterisk/templates/extensions.conf.tmpl /etc/asterisk/extensions.conf
+
+# Arquivos customizáveis opcionais (evita erro de #tryinclude)
+touch /etc/asterisk/pjsip_custom.conf /etc/asterisk/queues_custom.conf /etc/asterisk/extensions_custom.conf
+
+chown -R asterisk:asterisk /var/run/asterisk /etc/asterisk /var/spool/asterisk /var/log/asterisk /var/lib/asterisk
+chmod 600 /etc/asterisk/keys/asterisk.key /etc/asterisk/keys/asterisk.pem
+
+exec "$@"

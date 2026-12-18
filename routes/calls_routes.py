@@ -195,9 +195,11 @@ def get_calls_report():
 
             fila_destino = None
             if call.transfer and call.transferexten:
-                PREFIXO = "xcallyQueueExtension"
-                if PREFIXO in call.transferexten:
-                    fila_destino = call.transferexten.replace(PREFIXO, "")
+                PREFIXO_LEGADO = "xcallyQueueExtension"
+                if PREFIXO_LEGADO in call.transferexten:
+                    fila_destino = call.transferexten.replace(PREFIXO_LEGADO, "")
+                else:
+                    fila_destino = call.transferexten
             
             duracao_fila = 0
             if call.holdtime:

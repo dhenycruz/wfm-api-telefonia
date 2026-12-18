@@ -1,31 +1,177 @@
+name: avlis-telefonia
+
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: avlis-telefonia-postgres
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - max_connections=60
+      - -c
+      - work_mem=4MB
+    environment:
+      POSTGRES_DB: ${WFM_DB_NAME:-wfm_telefonia}
+      POSTGRES_USER: ${WFM_DB_USER:-wfm}
+      POSTGRES_PASSWORD: ${WFM_DB_PASSWORD:-troque_esta_senha_db}
+      TZ: America/Sao_Paulo
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_telefonia_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WFM_DB_USER:-wfm} -d ${WFM_DB_NAME:-wfm_telefonia}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: avlis-telefonia-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"
+    volumes:
+      - redis_telefonia_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  asterisk:
+    build:
+      context: ./asterisk
+      dockerfile: Dockerfile
+    container_name: avlis-telefonia-asterisk
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - path: ./.env
+        required: false
+    environment:
+      TZ: America/Sao_Paulo
+      ASTERISK_HTTP_PORT: ${ASTERISK_HTTP_PORT:-8088}
+      ASTERISK_AMI_PORT: ${ASTERISK_AMI_PORT:-5038}
+      ASTERISK_AMI_USER: ${ASTERISK_AMI_USER:-wfm_ami}
+      ASTERISK_AMI_SECRET: ${ASTERISK_AMI_SECRET:-troque_esta_senha_ami}
+      ASTERISK_SIP_DEFAULT_SECRET: ${ASTERISK_SIP_DEFAULT_SECRET:-AvlisSip2026!}
+      ASTERISK_STUN_URL: ${ASTERISK_STUN_URL:-stun:stun.l.google.com:19302}
+      ASTERISK_EXTERNAL_IP: ${ASTERISK_EXTERNAL_IP:-}
+      ASTERISK_LOCAL_NET: ${ASTERISK_LOCAL_NET:-192.168.0.0/16}
+      ASTERISK_SIP_DOMAIN: ${ASTERISK_SIP_DOMAIN:-localhost}
+    volumes:
+      - asterisk_recordings:/var/spool/asterisk/monitor
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   wfm-api:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: avlis-wfm-api
+    container_name: avlis-telefonia-api
     restart: unless-stopped
+    command: ["sh", "-c", "python init_db.py && python app.py"]
     ports:
-      - "5001:5001"
+      - "${WFM_API_PORT:-5002}:${WFM_API_PORT:-5002}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     env_file:
       - path: ./.env
         required: false
       - path: ./.env.wfm
         required: false
     environment:
-      - TZ=America/Sao_Paulo
-      - PYTHONUNBUFFERED=1
+      TZ: America/Sao_Paulo
+      PYTHONUNBUFFERED: "1"
+      WFM_API_PORT: ${WFM_API_PORT:-5002}
+      WFM_DB_PROTOCOL: ${WFM_DB_PROTOCOL:-postgresql}
+      WFM_DB_HOST: ${WFM_DB_HOST:-postgres}
+      WFM_DB_PORT: ${WFM_DB_PORT:-5432}
+      WFM_DB_NAME: ${WFM_DB_NAME:-wfm_telefonia}
+      WFM_DB_USER: ${WFM_DB_USER:-wfm}
+      WFM_DB_PASSWORD: ${WFM_DB_PASSWORD:-troque_esta_senha_db}
+      WFM_DB_TLS_VERIFY: ${WFM_DB_TLS_VERIFY:-false}
+      WFM_REDIS_URL: ${WFM_REDIS_URL:-redis://redis:6379/0}
+      WFM_TELEPHONY_PROVIDER: ${WFM_TELEPHONY_PROVIDER:-asterisk}
+      ASTERISK_AMI_HOST: ${ASTERISK_AMI_HOST:-host.docker.internal}
+      ASTERISK_AMI_PORT: ${ASTERISK_AMI_PORT:-5038}
+      ASTERISK_AMI_USER: ${ASTERISK_AMI_USER:-wfm_ami}
+      ASTERISK_AMI_SECRET: ${ASTERISK_AMI_SECRET:-troque_esta_senha_ami}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./:/app
-      - wfm_api_data:/app/data
+      - wfm_telefonia_data:/app/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5001/"]
-      interval: 30s
+      test: ["CMD-SHELL", "curl -f http://localhost:${WFM_API_PORT:-5002}/health || exit 1"]
+      interval: 20s
       timeout: 5s
-      retries: 3
-      start_period: 10s
+      retries: 5
+      start_period: 20s
+
+  ami-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: avlis-telefonia-ami-worker
+    restart: unless-stopped
+    command: ["python", "-u", "ami_worker/worker.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      wfm-api:
+        condition: service_healthy
+      asterisk:
+        condition: service_started
+    env_file:
+      - path: ./.env
+        required: false
+      - path: ./.env.wfm
+        required: false
+    environment:
+      TZ: America/Sao_Paulo
+      PYTHONUNBUFFERED: "1"
+      WFM_DB_PROTOCOL: ${WFM_DB_PROTOCOL:-postgresql}
+      WFM_DB_HOST: ${WFM_DB_HOST:-postgres}
+      WFM_DB_PORT: ${WFM_DB_PORT:-5432}
+      WFM_DB_NAME: ${WFM_DB_NAME:-wfm_telefonia}
+      WFM_DB_USER: ${WFM_DB_USER:-wfm}
+      WFM_DB_PASSWORD: ${WFM_DB_PASSWORD:-troque_esta_senha_db}
+      WFM_DB_TLS_VERIFY: ${WFM_DB_TLS_VERIFY:-false}
+      WFM_REDIS_URL: ${WFM_REDIS_URL:-redis://redis:6379/0}
+      ASTERISK_AMI_HOST: ${ASTERISK_AMI_HOST:-host.docker.internal}
+      ASTERISK_AMI_PORT: ${ASTERISK_AMI_PORT:-5038}
+      ASTERISK_AMI_USER: ${ASTERISK_AMI_USER:-wfm_ami}
+      ASTERISK_AMI_SECRET: ${ASTERISK_AMI_SECRET:-troque_esta_senha_ami}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./:/app
 
 volumes:
-  wfm_api_data:
+  postgres_telefonia_data:
+  redis_telefonia_data:
+  asterisk_recordings:
+  wfm_telefonia_data:

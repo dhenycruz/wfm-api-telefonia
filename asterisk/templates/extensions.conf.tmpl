@@ -1,0 +1,73 @@
+[general]
+static=yes
+writeprotect=no
+clearglobalvars=no
+
+[from-internal]
+; Teste rápido de áudio e microfone WebRTC (*43)
+exten => *43,1,NoOp(Teste de Eco WebRTC - ${CALLERID(all)})
+ same => n,Answer()
+ same => n,Wait(0.5)
+ same => n,Playback(beep)
+ same => n,Echo()
+ same => n,Hangup()
+
+; Chamadas diretas entre ramais WebRTC (1000-1999)
+exten => _1XXX,1,NoOp(Chamada interna para ramal ${EXTEN})
+ same => n,Dial(PJSIP/${EXTEN},30,tT)
+ same => n,Hangup()
+
+; Acesso direto às filas para teste interno (6001..6004)
+exten => 6001,1,NoOp(Entrada direta fila atendimento_n1)
+ same => n,Answer()
+ same => n,Queue(atendimento_n1,t,,,300)
+ same => n,Hangup()
+
+exten => 6002,1,NoOp(Entrada direta fila suporte_n2)
+ same => n,Answer()
+ same => n,Queue(suporte_n2,t,,,300)
+ same => n,Hangup()
+
+exten => 6003,1,NoOp(Entrada direta fila retencao)
+ same => n,Answer()
+ same => n,Queue(retencao,t,,,300)
+ same => n,Hangup()
+
+exten => 6004,1,NoOp(Entrada direta fila comercial)
+ same => n,Answer()
+ same => n,Queue(comercial,t,,,300)
+ same => n,Hangup()
+
+; URA de teste (7000)
+exten => 7000,1,Goto(ura-principal,s,1)
+
+[ura-principal]
+exten => s,1,NoOp(URA Principal - Entrada ${CALLERID(num)})
+ same => n,Answer()
+ same => n,Wait(0.5)
+ same => n,Background(beep)
+ same => n,WaitExten(5)
+
+exten => 1,1,Queue(atendimento_n1,t,,,300)
+ same => n,Hangup()
+
+exten => 2,1,Queue(suporte_n2,t,,,300)
+ same => n,Hangup()
+
+exten => 3,1,Queue(retencao,t,,,300)
+ same => n,Hangup()
+
+exten => 4,1,Queue(comercial,t,,,300)
+ same => n,Hangup()
+
+exten => t,1,Queue(atendimento_n1,t,,,300)
+ same => n,Hangup()
+
+exten => i,1,Playback(beep)
+ same => n,Goto(s,2)
+
+[from-trunk]
+exten => _X.,1,Goto(ura-principal,s,1)
+exten => s,1,Goto(ura-principal,s,1)
+
+#tryinclude extensions_custom.conf

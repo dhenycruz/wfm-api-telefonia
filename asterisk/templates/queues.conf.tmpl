@@ -1,0 +1,34 @@
+[general]
+persistentmembers = yes
+autofill = yes
+shared_lastcall = yes
+
+[queue-base](!)
+musicclass = default
+strategy = rrmemory
+timeout = 20
+retry = 5
+wrapuptime = 5
+maxlen = 0
+servicelevel = 20
+ringinuse = no
+joinempty = yes
+leavewhenempty = no
+eventwhencalled = yes
+eventmemberstatus = yes
+reportholdtime = yes
+
+[atendimento_n1](queue-base)
+strategy = rrmemory
+
+[suporte_n2](queue-base)
+strategy = leastrecent
+timeout = 25
+
+[retencao](queue-base)
+strategy = rrmemory
+
+[comercial](queue-base)
+strategy = rrmemory
+
+#tryinclude queues_custom.conf
