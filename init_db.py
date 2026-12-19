@@ -459,12 +459,85 @@ def _seed_default_telephony():
             db.session.add(PermissaoPerfil(perfil=prof, permissao=perm, subpermissao=sub, permitido=True))
 
     db.session.commit()
+    _backfill_missing_extensions()
     try:
         from services.telephony_service import sync_asterisk_custom_configs
         sync_asterisk_custom_configs(reload_ami=os.path.exists("/.dockerenv"))
     except Exception:
         pass
     print("[✓] Filas, pausas e ramais WebRTC base inicializados com sucesso.")
+
+
+def _backfill_missing_extensions():
+    """Garante ramal automatico (com ligacao interna bloqueada por padrao) para usuarios e ativos sem ramal."""
+    from services.telephony_service import get_next_free_extension, sync_collaborator_bindings
+
+    created_count = 0
+    for u in Usuarios.query.order_by(Usuarios.id).all():
+        perfil_val = str(u.perfil or "").strip().lower()
+        if perfil_val == "tv":
+            continue
+
+        mat = str(u.matricula or "").strip() or None
+        existing = TelefoniaRamais.query.filter_by(usuario_id=u.id).first()
+        if not existing and mat:
+            existing = TelefoniaRamais.query.filter_by(matricula=mat).first()
+            if existing and not existing.usuario_id:
+                existing.usuario_id = u.id
+        if existing:
+            continue
+
+        func_obj = Funcionarios.query.filter_by(matricula=mat).first() if mat else None
+        candidate = None
+        if func_obj and func_obj.ramal:
+            raw_func_ramal = str(func_obj.ramal).strip()
+            if raw_func_ramal and not TelefoniaRamais.query.filter_by(ramal=raw_func_ramal).first():
+                candidate = raw_func_ramal
+        if not candidate:
+            candidate = get_next_free_extension()
+
+        sync_collaborator_bindings(
+            usuario=u,
+            funcionario=func_obj,
+            ramal_number=candidate,
+            queues=(["atendimento_n1"] if perfil_val == "operador" else []),
+            criar_no_rh=False,
+            nome_completo=u.nome,
+            matricula=mat,
+            perfil=perfil_val or "operador",
+            allow_internal_calls=False,
+            reload_ami=False,
+        )
+        created_count += 1
+
+    for func_obj in Funcionarios.query.filter(Funcionarios.status_atual == "Ativo").order_by(Funcionarios.id).all():
+        cargo_lower = str(func_obj.cargo or "").lower()
+        if "tv" in cargo_lower or "visualizador" in cargo_lower:
+            continue
+        mat = str(func_obj.matricula or "").strip() or None
+        if mat and TelefoniaRamais.query.filter_by(matricula=mat).first():
+            continue
+        if func_obj.ramal and TelefoniaRamais.query.filter_by(ramal=str(func_obj.ramal).strip()).first():
+            continue
+
+        perfil_cargo = "operador" if "operador" in cargo_lower else ("supervisor" if "supervisor" in cargo_lower else "staff")
+        candidate = str(func_obj.ramal or "").strip() or get_next_free_extension()
+        sync_collaborator_bindings(
+            funcionario=func_obj,
+            ramal_number=candidate,
+            queues=func_obj.queue if func_obj.queue else ([] if perfil_cargo != "operador" else ["atendimento_n1"]),
+            criar_no_rh=False,
+            nome_completo=func_obj.nome_completo,
+            matricula=mat,
+            perfil=perfil_cargo,
+            allow_internal_calls=False,
+            reload_ami=False,
+        )
+        created_count += 1
+
+    if created_count:
+        db.session.commit()
+        print(f"[✓] {created_count} ramal(is) preenchido(s) automaticamente para cadastros existentes (internas bloqueadas ate liberacao do Admin).")
 
 
 def init_database():
