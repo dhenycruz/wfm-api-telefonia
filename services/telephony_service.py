@@ -6,8 +6,12 @@ e envio de comandos AMI sem depender de XCally ou nomes fixos MDS/MESP.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
+import shutil
+import wave
 from datetime import datetime, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -521,6 +525,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
             (custom_dir / "queues_custom.conf").write_text("\n".join(queues_lines) + "\n", encoding="utf-8")
             (custom_dir / "extensions_custom.conf").write_text("\n".join(extens_lines) + "\n", encoding="utf-8")
             (custom_dir / "pjsip_custom.conf").write_text("\n".join(pjsip_lines) + "\n", encoding="utf-8")
+            ensure_default_ura_sounds(custom_dir)
             written_files = ["queues_custom.conf", "extensions_custom.conf", "pjsip_custom.conf"]
         except OSError:
             pass
@@ -535,6 +540,184 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
             reloaded["error"] = str(exc)
 
     return {"written": written_files, "reloaded": reloaded}
+
+
+URA_SOUND_SLOTS: Dict[str, Dict[str, str]] = {
+    "principal": {
+        "slot": "principal",
+        "filename": "ura_principal.wav",
+        "titulo": "Menu Principal da URA (7000)",
+        "descricao": "Reproduzida ao discar 7000 ou receber chamada externa na entrada.",
+        "texto_padrao": "Olá! Bem-vindo à central de atendimento. Digite 1 para Atendimento N1, 2 para Suporte Técnico, 3 para Retenção, 4 para Comercial, ou aguarde na linha.",
+    },
+    "invalida": {
+        "slot": "invalida",
+        "filename": "ura_invalida.wav",
+        "titulo": "Mensagem de Opção Inválida",
+        "descricao": "Reproduzida quando o chamador pressiona uma tecla fora do menu.",
+        "texto_padrao": "Opção inválida. Por favor, tente novamente.",
+    },
+}
+
+
+def _ura_bundled_sounds_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "asterisk" / "sounds"
+
+
+def _ura_custom_sounds_dir(custom_dir: Optional[Path] = None) -> Path:
+    base = custom_dir or Path(os.getenv("ASTERISK_CUSTOM_DIR", "/etc/asterisk/custom").strip() or "/etc/asterisk/custom")
+    return base / "sounds"
+
+
+def ensure_default_ura_sounds(custom_dir: Optional[Path] = None) -> List[str]:
+    copied: List[str] = []
+    bundled_dir = _ura_bundled_sounds_dir()
+    target_dir = _ura_custom_sounds_dir(custom_dir)
+    if not bundled_dir.exists():
+        return copied
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for meta in URA_SOUND_SLOTS.values():
+        fname = meta["filename"]
+        src = bundled_dir / fname
+        dst = target_dir / fname
+        if src.is_file() and not dst.exists():
+            shutil.copyfile(src, dst)
+            try:
+                os.chmod(dst, 0o644)
+            except OSError:
+                pass
+            copied.append(fname)
+    return copied
+
+
+def resolve_ura_sound_file(slot: str) -> Optional[Path]:
+    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
+    if not meta:
+        return None
+    fname = meta["filename"]
+    custom_file = _ura_custom_sounds_dir() / fname
+    if custom_file.is_file() and custom_file.stat().st_size > 44:
+        return custom_file
+    bundled_file = _ura_bundled_sounds_dir() / fname
+    if bundled_file.is_file() and bundled_file.stat().st_size > 44:
+        return bundled_file
+    return None
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _wav_metadata(path: Path) -> Dict[str, Any]:
+    duration_sec = 0.0
+    sample_rate = 0
+    channels = 0
+    try:
+        with wave.open(str(path), "rb") as w:
+            channels = w.getnchannels()
+            sample_rate = w.getframerate()
+            frames = w.getnframes()
+            if sample_rate > 0:
+                duration_sec = round(frames / float(sample_rate), 2)
+    except Exception:
+        pass
+    stat = path.stat()
+    return {
+        "size_bytes": stat.st_size,
+        "duration_seconds": duration_sec,
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "updated_at": datetime.fromtimestamp(stat.st_mtime, _TZ_SP).isoformat(),
+    }
+
+
+def get_ura_sounds_status() -> List[Dict[str, Any]]:
+    bundled_dir = _ura_bundled_sounds_dir()
+    custom_dir = _ura_custom_sounds_dir()
+    rows: List[Dict[str, Any]] = []
+    for slot_key, meta in URA_SOUND_SLOTS.items():
+        fname = meta["filename"]
+        active_file = resolve_ura_sound_file(slot_key)
+        bundled_file = bundled_dir / fname
+        custom_file = custom_dir / fname
+        is_custom = False
+        if custom_file.is_file() and bundled_file.is_file():
+            try:
+                is_custom = _file_sha256(custom_file) != _file_sha256(bundled_file)
+            except OSError:
+                is_custom = False
+        elif custom_file.is_file():
+            is_custom = True
+
+        info: Dict[str, Any] = {
+            **meta,
+            "exists": bool(active_file),
+            "is_custom": is_custom,
+            "source": "custom" if is_custom else "default",
+            "duration_seconds": 0.0,
+            "size_bytes": 0,
+            "sample_rate": 0,
+            "channels": 0,
+            "updated_at": None,
+        }
+        if active_file:
+            info.update(_wav_metadata(active_file))
+        rows.append(info)
+    return rows
+
+
+def save_ura_sound(slot: str, raw_bytes: bytes) -> Dict[str, Any]:
+    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
+    if not meta:
+        raise ValueError("Slot de URA inválido. Use 'principal' ou 'invalida'.")
+    if not raw_bytes or len(raw_bytes) <= 44:
+        raise ValueError("Arquivo de áudio vazio ou inválido.")
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        raise ValueError("Arquivo excede o limite de 10 MB.")
+
+    try:
+        with wave.open(io.BytesIO(raw_bytes), "rb") as w:
+            channels = w.getnchannels()
+            sampwidth = w.getsampwidth()
+            framerate = w.getframerate()
+            nframes = w.getnframes()
+    except wave.Error as exc:
+        raise ValueError(f"Formato inválido: envie um WAV PCM válido ({exc}).") from exc
+
+    if channels != 1 or sampwidth != 2 or framerate not in (8000, 16000) or nframes <= 0:
+        raise ValueError("O arquivo WAV deve estar em PCM 16-bit Mono (8000 Hz ou 16000 Hz).")
+
+    target_dir = _ura_custom_sounds_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / meta["filename"]
+    target_path.write_bytes(raw_bytes)
+    try:
+        os.chmod(target_path, 0o644)
+    except OSError:
+        pass
+    return next(item for item in get_ura_sounds_status() if item["slot"] == meta["slot"])
+
+
+def restore_ura_sound(slot: str) -> Dict[str, Any]:
+    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
+    if not meta:
+        raise ValueError("Slot de URA inválido. Use 'principal' ou 'invalida'.")
+    bundled_file = _ura_bundled_sounds_dir() / meta["filename"]
+    if not bundled_file.is_file():
+        raise FileNotFoundError("Áudio padrão da URA não encontrado no servidor.")
+    target_dir = _ura_custom_sounds_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / meta["filename"]
+    shutil.copyfile(bundled_file, target_path)
+    try:
+        os.chmod(target_path, 0o644)
+    except OSError:
+        pass
+    return next(item for item in get_ura_sounds_status() if item["slot"] == meta["slot"])
 
 
 def emit_telephony_socket(event_name: str, payload: Dict[str, Any]) -> None:

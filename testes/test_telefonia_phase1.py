@@ -1144,6 +1144,100 @@ class TestTelephonyPhase1(unittest.TestCase):
                     (400, 404),
                 )
 
+    def test_ura_audio_listing_upload_preview_and_restore(self):
+        import io
+        import tempfile
+        import wave
+
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_headers = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        resp_op = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_op.status_code, 200)
+        op_headers = {"Authorization": f"Bearer {resp_op.get_json()['token']}"}
+
+        # Cria WAV PCM mono 8kHz valido em memoria para upload de teste
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\x00\x00" * 4000)  # 0.5 segundo de silencio
+        custom_wav_bytes = wav_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as custom_dir, patch.dict(
+            os.environ, {"ASTERISK_CUSTOM_DIR": custom_dir}
+        ):
+            # Operador nao pode gerenciar nem baixar endpoints administrativos da URA
+            self.assertEqual(self.client.get("/api/telefonia/ura", headers=op_headers).status_code, 403)
+            self.assertEqual(
+                self.client.post("/api/telefonia/ura/audio/principal/restaurar", headers=op_headers).status_code,
+                403,
+            )
+
+            # Admin visualiza os 2 slots padrao vindos de wfm-api/asterisk/sounds
+            list_resp = self.client.get("/api/telefonia/ura", headers=admin_headers)
+            self.assertEqual(list_resp.status_code, 200)
+            slots = list_resp.get_json()
+            self.assertEqual([item["slot"] for item in slots], ["principal", "invalida"])
+            principal = slots[0]
+            self.assertTrue(principal["exists"])
+            self.assertFalse(principal["is_custom"])
+            self.assertEqual(principal["source"], "default")
+            self.assertEqual(principal["sample_rate"], 8000)
+            self.assertEqual(principal["channels"], 1)
+            self.assertGreater(principal["duration_seconds"], 1.0)
+
+            # Preview streaming WAV padrao
+            with self.client.get("/api/telefonia/ura/audio/principal", headers=admin_headers) as wav_resp:
+                self.assertEqual(wav_resp.status_code, 200)
+                self.assertIn("audio/wav", wav_resp.content_type)
+                self.assertTrue(wav_resp.data.startswith(b"RIFF"))
+
+            # Arquivo invalido retorna 400
+            bad_resp = self.client.post(
+                "/api/telefonia/ura/audio/principal",
+                headers=admin_headers,
+                data={"file": (io.BytesIO(b"not-a-wav"), "invalido.mp3")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(bad_resp.status_code, 400)
+
+            # Upload de WAV PCM Mono 8kHz personalizado atualiza status para custom
+            ok_resp = self.client.post(
+                "/api/telefonia/ura/audio/principal",
+                headers=admin_headers,
+                data={"file": (io.BytesIO(custom_wav_bytes), "saudacao.wav")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+            ok_audio = ok_resp.get_json()["audio"]
+            self.assertTrue(ok_audio["is_custom"])
+            self.assertEqual(ok_audio["source"], "custom")
+            self.assertEqual(ok_audio["duration_seconds"], 0.5)
+
+            with self.client.get("/api/telefonia/ura/audio/principal", headers=admin_headers) as custom_stream:
+                self.assertEqual(custom_stream.status_code, 200)
+                self.assertEqual(custom_stream.data, custom_wav_bytes)
+
+            # Restauracao volta imediatamente para a voz padrao PT-BR
+            rest_resp = self.client.post(
+                "/api/telefonia/ura/audio/principal/restaurar",
+                headers=admin_headers,
+            )
+            self.assertEqual(rest_resp.status_code, 200)
+            restored = rest_resp.get_json()["audio"]
+            self.assertFalse(restored["is_custom"])
+            self.assertEqual(restored["source"], "default")
+            self.assertGreater(restored["duration_seconds"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

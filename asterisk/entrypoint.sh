@@ -41,7 +41,14 @@ else
     export ASTERISK_ICE_CANDIDATES_BLOCK="; [ice_host_candidates] desativado"
 fi
 
-mkdir -p /var/run/asterisk /etc/asterisk/keys /etc/asterisk/custom /var/spool/asterisk/monitor /var/log/asterisk
+mkdir -p /var/run/asterisk /etc/asterisk/keys /etc/asterisk/custom /etc/asterisk/custom/sounds /var/spool/asterisk/monitor /var/log/asterisk
+
+for snd in ura_principal.wav ura_invalida.wav; do
+    if [ -f "/etc/asterisk/sounds_defaults/${snd}" ] && [ ! -f "/etc/asterisk/custom/sounds/${snd}" ]; then
+        cp "/etc/asterisk/sounds_defaults/${snd}" "/etc/asterisk/custom/sounds/${snd}"
+        chmod 644 "/etc/asterisk/custom/sounds/${snd}"
+    fi
+done
 
 # Gera certificados DTLS autoassinados caso não existam (exigido pelo WebRTC)
 if [ ! -f /etc/asterisk/keys/asterisk.crt ] || [ ! -f /etc/asterisk/keys/asterisk.key ]; then

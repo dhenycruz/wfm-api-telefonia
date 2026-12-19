@@ -61,10 +61,8 @@ exten => _1XXX,1,NoOp(Chamada interna bloqueada pelo Admin - ramal ${CALLERID(nu
 [ura-principal]
 exten => s,1,NoOp(URA Principal - Entrada ${CALLERID(num)})
  same => n,Answer()
- same => n,Wait(1.2)
- same => n,Background(beep)
- same => n,Wait(0.4)
- same => n,Background(beep)
+ same => n,Wait(0.8)
+ same => n,Background(/etc/asterisk/custom/sounds/ura_principal)
  same => n,WaitExten(5)
 
 exten => 1,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
@@ -87,8 +85,8 @@ exten => t,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
  same => n,Queue(atendimento_n1,t,,,300)
  same => n,Hangup()
 
-exten => i,1,Playback(beep)
- same => n,Goto(s,2)
+exten => i,1,Playback(/etc/asterisk/custom/sounds/ura_invalida)
+ same => n,Goto(s,3)
 
 [from-trunk]
 exten => _X.,1,Goto(ura-principal,s,1)

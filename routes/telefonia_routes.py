@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import re
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, g, jsonify, request, send_file
 
 from config import Config
 from database.connection import db
@@ -33,8 +33,12 @@ from services.telephony_service import (
     get_redis_agent_state,
     get_station_payload,
     get_team_extensions_summary,
+    get_ura_sounds_status,
     open_ami_client,
+    resolve_ura_sound_file,
     resolve_user_extension,
+    restore_ura_sound,
+    save_ura_sound,
     sync_asterisk_custom_configs,
     sync_collaborator_bindings,
     update_agent_redis_optimistic,
@@ -766,3 +770,48 @@ def supervisor_despausar_operador(ramal: str):
         return jsonify({"mensagem": "Operador liberado para atendimento.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
+
+
+@telefonia_bp.route("/telefonia/ura", methods=["GET"])
+@require_profiles("admin", "administrador", "planejamento_trafego", "supervisor", "coordenacao", "gerencial")
+def listar_audios_ura():
+    return jsonify(get_ura_sounds_status()), 200
+
+
+@telefonia_bp.route("/telefonia/ura/audio/<string:slot>", methods=["GET"])
+@require_profiles("admin", "administrador", "planejamento_trafego", "supervisor", "coordenacao", "gerencial")
+def baixar_audio_ura(slot: str):
+    file_path = resolve_ura_sound_file(slot)
+    if not file_path:
+        return jsonify({"erro": "Áudio da URA não encontrado."}), 404
+    as_download = request.args.get("download") in ("1", "true", "True")
+    return send_file(
+        file_path,
+        mimetype="audio/wav",
+        as_attachment=as_download,
+        download_name=file_path.name,
+        conditional=True,
+    )
+
+
+@telefonia_bp.route("/telefonia/ura/audio/<string:slot>", methods=["POST"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def enviar_audio_ura(slot: str):
+    upload = request.files.get("file")
+    if not upload:
+        return jsonify({"erro": "Envie o arquivo de áudio no campo 'file'."}), 400
+    try:
+        updated = save_ura_sound(slot, upload.read())
+        return jsonify({"mensagem": "Áudio da URA atualizado com sucesso.", "audio": updated}), 200
+    except ValueError as exc:
+        return jsonify({"erro": str(exc)}), 400
+
+
+@telefonia_bp.route("/telefonia/ura/audio/<string:slot>/restaurar", methods=["POST"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def restaurar_audio_ura(slot: str):
+    try:
+        restored = restore_ura_sound(slot)
+        return jsonify({"mensagem": "Voz padrão da URA restaurada.", "audio": restored}), 200
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"erro": str(exc)}), 400
