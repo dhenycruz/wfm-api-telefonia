@@ -660,6 +660,165 @@ class TestTelephonyPhase1(unittest.TestCase):
                 self.assertIn("serverNow", live_payload)
                 self.assertIn("-03:00", live_payload["serverNow"])
 
+    def test_pause_rejected_when_offline_or_ami_fails_no_ghost_banheiro(self):
+        import json
+        from services import telephony_service as ts
+
+        resp_op = self.client.post(
+            "/api/login",
+            json={"login": "carla.souza", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_op.status_code, 200)
+        op_headers = {"Authorization": f"Bearer {resp_op.get_json()['token']}"}
+
+        resp_sup = self.client.post(
+            "/api/login",
+            json={"login": "supervisor", "senha": os.getenv("WFM_SUP_DEFAULT_PASSWORD", "sup123456")},
+        )
+        self.assertEqual(resp_sup.status_code, 200)
+        sup_headers = {"Authorization": f"Bearer {resp_sup.get_json()['token']}"}
+
+        # Carla offline / sem fila no Redis: tentativa de pausar deve falhar (409) e NUNCA gravar Banheiro
+        self.fake_redis.hset(
+            ts.REDIS_KEY_AGENTS,
+            "1003",
+            json.dumps({"ramal": "1003", "online": False, "globalStatus": "offline", "activeQueues": []}),
+        )
+        with patch("services.telephony_service.get_redis_client", return_value=self.fake_redis):
+            with patch("routes.telefonia_routes.open_ami_client") as mock_ami:
+                r1 = self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Banheiro"}, headers=op_headers)
+                r2 = self.client.post(
+                    "/api/telefonia/supervisor/operadores/1003/pausa",
+                    json={"motivo": "Banheiro"},
+                    headers=sup_headers,
+                )
+                self.assertEqual(r1.status_code, 409)
+                self.assertEqual(r2.status_code, 409)
+                mock_ami.assert_not_called()
+
+            saved = json.loads(self.fake_redis.hget(ts.REDIS_KEY_AGENTS, "1003"))
+            self.assertFalse(saved["online"])
+            self.assertEqual(saved["globalStatus"], "offline")
+            self.assertIsNone(saved.get("pauseType"))
+
+        # Mesmo com Redis frio, se AMI retornar Error (Interface not found), não grava Banheiro no Redis
+        cold_redis = FakeRedis()
+        fake_ami = MagicMock()
+        fake_ami.__enter__.return_value = fake_ami
+        fake_ami.__exit__.return_value = None
+        fake_ami.queue_pause.return_value = {"Response": "Error", "Message": "Interface not found"}
+        with patch("services.telephony_service.get_redis_client", return_value=cold_redis):
+            with patch("routes.telefonia_routes.open_ami_client", return_value=fake_ami):
+                r3 = self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Banheiro"}, headers=op_headers)
+                self.assertEqual(r3.status_code, 409)
+        self.assertIsNone(cold_redis.hget(ts.REDIS_KEY_AGENTS, "1003"))
+
+    def test_pause_preserved_when_receiving_call_and_ghost_reconciled(self):
+        import json
+
+        fake_redis = FakeRedis()
+        removed_calls = []
+
+        def fake_disconnect(ramal, queues):
+            removed_calls.append((ramal, list(queues)))
+
+        with app.app_context():
+            processor = AmiEventProcessor(
+                redis_client=fake_redis,
+                server_name="PABX_TEST",
+                disconnect_stale_cb=fake_disconnect,
+            )
+            # 1. Ramal 1001 entra em fila e ativa pausa Banheiro
+            processor.process_event({
+                "Event": "QueueMemberAdded",
+                "Queue": "atendimento_n1",
+                "Interface": "PJSIP/1001",
+                "Paused": "0",
+            })
+            processor.process_event({
+                "Event": "QueueMemberPause",
+                "Queue": "atendimento_n1",
+                "Interface": "PJSIP/1001",
+                "Paused": "1",
+                "PausedReason": "Banheiro",
+            })
+            started_pause_at = json.loads(fake_redis.hget("wfm:telephony:agents", "1001"))["lastPauseAt"]
+
+            # 2. Recebe ligação direta enquanto está pausado: tocando mantém pausa, falando suspende e ao terminar restaura Banheiro
+            processor.process_event({
+                "Event": "QueueMemberStatus",
+                "Queue": "atendimento_n1",
+                "Interface": "PJSIP/1001",
+                "Status": "6",  # RINGING
+                "Paused": "1",
+                "PausedReason": "Banheiro",
+            })
+            while_ringing = json.loads(fake_redis.hget("wfm:telephony:agents", "1001"))
+            self.assertEqual(while_ringing["globalStatus"], "pause")
+            self.assertEqual(while_ringing["pauseType"], "Banheiro")
+
+            processor.process_event({
+                "Event": "QueueMemberStatus",
+                "Queue": "atendimento_n1",
+                "Interface": "PJSIP/1001",
+                "Status": "2",  # INUSE / falando
+                "Paused": "1",
+                "PausedReason": "Banheiro",
+            })
+            while_busy = json.loads(fake_redis.hget("wfm:telephony:agents", "1001"))
+            self.assertEqual(while_busy["globalStatus"], "busy")
+            self.assertTrue(while_busy["pausedInQueue"])
+
+            processor.process_event({
+                "Event": "QueueMemberStatus",
+                "Queue": "atendimento_n1",
+                "Interface": "PJSIP/1001",
+                "Status": "1",  # NOT_INUSE após encerrar
+                "Paused": "1",
+                "PausedReason": "Banheiro",
+            })
+            restored = json.loads(fake_redis.hget("wfm:telephony:agents", "1001"))
+            self.assertEqual(restored["globalStatus"], "pause")
+            self.assertEqual(restored["pauseType"], "Banheiro")
+            self.assertEqual(restored["lastPauseAt"], started_pause_at)
+
+            # 3. Carla (1003) órfã em Redis ou UNAVAILABLE sem sessão web ativa deve ser desconectada no QueueStatusComplete
+            fake_redis.hset(
+                "wfm:telephony:agents",
+                "1003",
+                json.dumps({
+                    "ramal": "1003",
+                    "online": True,
+                    "globalStatus": "pause",
+                    "pauseType": "Banheiro",
+                    "activeQueues": ["atendimento_n1"],
+                }),
+            )
+            processor.process_event({"Event": "QueueParams", "Queue": "atendimento_n1", "Calls": "0"})
+            processor.process_event({
+                "Event": "QueueMember",
+                "Queue": "atendimento_n1",
+                "Location": "PJSIP/1001",
+                "Status": "1",
+                "Paused": "1",
+                "PausedReason": "Banheiro",
+            })
+            processor.process_event({
+                "Event": "QueueMember",
+                "Queue": "atendimento_n1",
+                "Location": "PJSIP/1003",
+                "Status": "5",  # UNAVAILABLE e sem SessaoUsuario ativa
+                "Paused": "1",
+                "PausedReason": "Banheiro",
+            })
+            processor.process_event({"Event": "QueueStatusComplete"})
+
+            carla_after = json.loads(fake_redis.hget("wfm:telephony:agents", "1003"))
+            self.assertFalse(carla_after["online"])
+            self.assertEqual(carla_after["globalStatus"], "offline")
+            self.assertIsNone(carla_after.get("pauseType"))
+            self.assertIn(("1003", ["atendimento_n1"]), removed_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

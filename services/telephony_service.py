@@ -211,7 +211,8 @@ def get_live_agents_payload() -> Dict[str, Any]:
         mat = (r.matricula or "").strip()
         if mat:
             seen_matriculas.add(mat)
-        live = redis_agents_by_ramal.get(r.ramal) or (redis_agents_by_mat.get(mat) if mat else None)
+        raw_live = redis_agents_by_ramal.get(r.ramal) or (redis_agents_by_mat.get(mat) if mat else None)
+        live = sanitize_live_agent_state(raw_live) if raw_live else None
         if live:
             rows.append(live)
             continue
@@ -257,9 +258,9 @@ def get_live_agents_payload() -> Dict[str, Any]:
         )
 
     # Inclui eventuais agentes online detectados pela AMI que ainda não têm registro na tabela de ramais
-    for ramal, live in redis_agents_by_ramal.items():
+    for ramal, raw_live in redis_agents_by_ramal.items():
         if ramal not in seen_ramais:
-            rows.append(live)
+            rows.append(sanitize_live_agent_state(raw_live))
 
     supervisores: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
@@ -320,7 +321,7 @@ def get_station_payload(usuario: Any, ramal_override: Optional[str] = None) -> O
         try:
             raw = client.hget(REDIS_KEY_AGENTS, ramal_cfg.ramal)
             if raw:
-                live_state = json.loads(raw)
+                live_state = sanitize_live_agent_state(json.loads(raw))
         except Exception:
             pass
 
@@ -534,6 +535,40 @@ def emit_telephony_socket(event_name: str, payload: Dict[str, Any]) -> None:
         pass
 
 
+def sanitize_live_agent_state(live: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Garante coerência: agente sem nenhuma fila ativa no Asterisk nunca conta como pausado/online."""
+    if not isinstance(live, dict):
+        return {}
+    state = dict(live)
+    active_queues = state.get("activeQueues")
+    no_queues = isinstance(active_queues, list) and len(active_queues) == 0
+    if not state.get("online") or no_queues:
+        state["online"] = False
+        state["status"] = "Offline"
+        state["state"] = "offline"
+        state["globalStatus"] = "offline"
+        state["pauseType"] = None
+        state["lastPauseAt"] = None
+        state["suspendedPauseType"] = None
+        state["suspendedLastPauseAt"] = None
+        state["pausedInQueue"] = False
+        state["atividade_atual"] = "Desconectado"
+    return state
+
+
+def get_redis_agent_state(ramal: str) -> Optional[Dict[str, Any]]:
+    client = get_redis_client()
+    if client is None:
+        return None
+    try:
+        raw = client.hget(REDIS_KEY_AGENTS, str(ramal).strip())
+        if not raw:
+            return None
+        return sanitize_live_agent_state(json.loads(raw))
+    except Exception:
+        return None
+
+
 def update_agent_redis_optimistic(
     ramal: str,
     *,
@@ -563,19 +598,31 @@ def update_agent_redis_optimistic(
                 if prev_status != "pause" or not state.get("lastPauseAt"):
                     state["lastPauseAt"] = now_iso
                 state["pauseType"] = pause_type or state.get("pauseType") or "Pausa"
+                state["pausedInQueue"] = True
+                state["suspendedPauseType"] = None
+                state["suspendedLastPauseAt"] = None
                 state["atividade_atual"] = f"Pausa ({state['pauseType']})"
                 state["state"] = "pause"
             elif global_status == "idle":
                 state["lastPauseAt"] = None
                 state["pauseType"] = None
+                state["pausedInQueue"] = False
+                state["suspendedPauseType"] = None
+                state["suspendedLastPauseAt"] = None
                 state["atividade_atual"] = "Disponível"
                 state["state"] = "available"
             elif global_status == "offline":
                 state["lastPauseAt"] = None
                 state["pauseType"] = None
+                state["pausedInQueue"] = False
+                state["suspendedPauseType"] = None
+                state["suspendedLastPauseAt"] = None
                 state["lastLoginAt"] = None
                 state["lastIdleAt"] = None
                 state["voiceStatusTime"] = 0
+                state["activeQueues"] = []
+                state["queue"] = ""
+                state["vqs"] = ""
                 state["atividade_atual"] = "Desconectado"
                 state["state"] = "offline"
         if active_queues is not None:
@@ -724,7 +771,7 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
         user_obj = users_by_id.get(r.usuario_id) if r.usuario_id else None
         mat = str(r.matricula or (user_obj.matricula if user_obj else "") or "").strip()
         func_obj = funcs_by_mat.get(mat) if mat else None
-        live = redis_agents.get(r.ramal) or {}
+        live = sanitize_live_agent_state(redis_agents.get(r.ramal) or {})
         assigned = [q.strip() for q in (r.queues or "").split(",") if q.strip()]
         active_queues = live.get("activeQueues") if isinstance(live.get("activeQueues"), list) else []
         global_status = live.get("globalStatus") or ("idle" if live.get("online") else "offline")

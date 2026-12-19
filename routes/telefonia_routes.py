@@ -28,6 +28,7 @@ from services.telephony_service import (
     get_live_pauses,
     get_live_queues,
     get_next_queue_extension,
+    get_redis_agent_state,
     get_station_payload,
     get_team_extensions_summary,
     open_ami_client,
@@ -43,6 +44,10 @@ telefonia_bp = Blueprint("telefonia_bp", __name__)
 def _is_manager() -> bool:
     perfil = (getattr(g, "perfil", None) or "").strip().lower()
     return perfil in ("dev", "admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
+
+
+def _ami_succeeded(resp: object) -> bool:
+    return isinstance(resp, dict) and str(resp.get("Response") or "").strip().lower() == "success"
 
 
 @telefonia_bp.route("/health", methods=["GET"])
@@ -460,6 +465,10 @@ def operador_pausar():
     if not ramal_cfg:
         return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
 
+    live = get_redis_agent_state(ramal_cfg.ramal)
+    if live is not None and (not live.get("online") or not (live.get("activeQueues") or [])):
+        return jsonify({"erro": "Operador fora das filas (deslogado). Aguarde o supervisor colocá-lo na fila."}), 409
+
     motivo = (data.get("motivo") or data.get("reason") or "Pausa").strip()
     queue = data.get("queue")
     interface = f"PJSIP/{ramal_cfg.ramal}"
@@ -467,6 +476,8 @@ def operador_pausar():
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=True, reason=motivo, queue=queue)
+        if not _ami_succeeded(resp):
+            return jsonify({"erro": (resp or {}).get("Message") or "Operador fora das filas no Asterisk; pausa não aplicada."}), 409
         update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo, emit_socket=True)
         return jsonify({"mensagem": "Pausa acionada.", "ramal": ramal_cfg.ramal, "motivo": motivo, "ami": resp}), 200
     except (AmiError, OSError) as exc:
@@ -481,12 +492,19 @@ def operador_despausar():
     if not ramal_cfg:
         return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
 
+    live = get_redis_agent_state(ramal_cfg.ramal)
     queue = data.get("queue")
     interface = f"PJSIP/{ramal_cfg.ramal}"
 
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=False, reason="Disponível", queue=queue)
+        if not _ami_succeeded(resp):
+            msg = str((resp or {}).get("Message") or "")
+            if "not found" in msg.lower() or (live is not None and not (live.get("activeQueues") or [])):
+                update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[], emit_socket=True)
+                return jsonify({"mensagem": "Operador fora das filas; estado sincronizado como offline.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
+            return jsonify({"erro": msg or "Não foi possível retornar da pausa na AMI."}), 409
         update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", emit_socket=True)
         return jsonify({"mensagem": "Operador disponível.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
     except (AmiError, OSError) as exc:
@@ -566,17 +584,23 @@ def supervisor_definir_filas_operador(ramal: str):
     if aplicar_agora:
         interface = f"PJSIP/{ramal_cfg.ramal}"
         member_name = ramal_cfg.display_name or ramal_cfg.ramal
+        live = get_redis_agent_state(ramal_cfg.ramal)
+        was_paused = bool(live and live.get("online") and live.get("globalStatus") == "pause")
+        prev_pause_type = (live.get("pauseType") if live else None) if was_paused else None
         try:
             with open_ami_client() as ami:
                 for q in prev_queues:
                     if q not in clean_queues:
                         ami_result[f"remove:{q}"] = ami.queue_remove(queue=q, interface=interface)
                 for q in clean_queues:
-                    ami_result[f"add:{q}"] = ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=False)
+                    ami_result[f"add:{q}"] = ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=was_paused)
+                    if was_paused and prev_pause_type:
+                        ami.queue_pause(interface=interface, paused=True, reason=prev_pause_type, queue=q)
             update_agent_redis_optimistic(
                 ramal_cfg.ramal,
                 online=bool(clean_queues),
-                global_status="idle" if clean_queues else "offline",
+                global_status="pause" if (clean_queues and was_paused) else ("idle" if clean_queues else "offline"),
+                pause_type=prev_pause_type if (clean_queues and was_paused) else None,
                 active_queues=clean_queues,
                 emit_socket=True,
             )
@@ -648,6 +672,10 @@ def supervisor_pausar_operador(ramal: str):
     if not ramal_cfg:
         return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
 
+    live = get_redis_agent_state(ramal_cfg.ramal)
+    if live is not None and (not live.get("online") or not (live.get("activeQueues") or [])):
+        return jsonify({"erro": f"Operador {ramal_cfg.ramal} está fora das filas (offline). Coloque-o na fila antes de pausar."}), 409
+
     data = request.get_json(silent=True) or {}
     motivo = (data.get("motivo") or "Pausa Supervisão").strip()
     queue = data.get("queue")
@@ -655,6 +683,8 @@ def supervisor_pausar_operador(ramal: str):
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=True, reason=motivo, queue=queue)
+        if not _ami_succeeded(resp):
+            return jsonify({"erro": (resp or {}).get("Message") or f"Ramal {ramal_cfg.ramal} não está ativo em fila no Asterisk."}), 409
         update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="pause", pause_type=motivo, emit_socket=True)
         return jsonify({"mensagem": "Pausa aplicada ao operador.", "ramal": ramal_cfg.ramal, "motivo": motivo, "ami": resp}), 200
     except (AmiError, OSError) as exc:
@@ -668,12 +698,19 @@ def supervisor_despausar_operador(ramal: str):
     if not ramal_cfg:
         return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
 
+    live = get_redis_agent_state(ramal_cfg.ramal)
     data = request.get_json(silent=True) or {}
     queue = data.get("queue")
     interface = f"PJSIP/{ramal_cfg.ramal}"
     try:
         with open_ami_client() as ami:
             resp = ami.queue_pause(interface=interface, paused=False, reason="Disponível", queue=queue)
+        if not _ami_succeeded(resp):
+            msg = str((resp or {}).get("Message") or "")
+            if "not found" in msg.lower() or (live is not None and not (live.get("activeQueues") or [])):
+                update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[], emit_socket=True)
+                return jsonify({"mensagem": "Operador fora das filas; estado sincronizado para offline.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
+            return jsonify({"erro": msg or "Não foi possível liberar operador na AMI."}), 409
         update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", emit_socket=True)
         return jsonify({"mensagem": "Operador liberado para atendimento.", "ramal": ramal_cfg.ramal, "ami": resp}), 200
     except (AmiError, OSError) as exc:

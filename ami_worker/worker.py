@@ -25,6 +25,8 @@ from app import app
 from ami_worker.event_processor import AmiEventProcessor
 from config import Config
 from services.ami_client import AmiError, format_ami_action, parse_ami_packet
+from services.session_service import expire_inactive_sessions
+from services.telephony_service import open_ami_client
 
 logging.basicConfig(
     level=os.getenv("AMI_WORKER_LOG_LEVEL", "INFO").upper(),
@@ -35,6 +37,7 @@ logger = logging.getLogger("ami_worker")
 RECONCILE_INTERVAL_SECONDS = int(os.getenv("AMI_RECONCILE_INTERVAL_SECONDS", "15"))
 HEARTBEAT_INTERVAL_SECONDS = int(os.getenv("AMI_HEARTBEAT_INTERVAL_SECONDS", "8"))
 INTRADAY_INTERVAL_SECONDS = int(os.getenv("INTRADAY_SNAPSHOT_INTERVAL_SECONDS", "300"))
+SESSION_SWEEP_INTERVAL_SECONDS = int(os.getenv("SESSION_SWEEP_INTERVAL_SECONDS", "30"))
 
 
 class AmiBridgeWorker:
@@ -53,7 +56,19 @@ class AmiBridgeWorker:
             redis_client=self.redis_client,
             emit_fn=self._emit_socketio,
             server_name=Config.ASTERISK_SERVER_NAME,
+            disconnect_stale_cb=self._disconnect_stale_operator,
         )
+
+    def _disconnect_stale_operator(self, ramal: str, queues: list[str]) -> None:
+        if not queues:
+            return
+        try:
+            with open_ami_client() as ami:
+                for q_code in queues:
+                    ami.queue_remove(queue=q_code, interface=f"PJSIP/{ramal}")
+            logger.info("Ramal offline sem sessão ativa '%s' removido das filas %s.", ramal, queues)
+        except (AmiError, OSError) as exc:
+            logger.warning("Não foi possível remover ramal órfão '%s' das filas %s: %s", ramal, queues, exc)
 
     def _emit_socketio(self, event_name: str, payload: dict) -> None:
         if self.sio is not None:
@@ -112,6 +127,7 @@ class AmiBridgeWorker:
             last_heartbeat = 0.0
             last_reconcile = 0.0
             last_intraday = time.monotonic()
+            last_session_sweep = time.monotonic()
 
             while self.running:
                 now_mono = time.monotonic()
@@ -125,6 +141,14 @@ class AmiBridgeWorker:
                 if authenticated and (now_mono - last_reconcile) >= RECONCILE_INTERVAL_SECONDS:
                     sock.sendall(format_ami_action("QueueStatus"))
                     last_reconcile = now_mono
+
+                if authenticated and (now_mono - last_session_sweep) >= SESSION_SWEEP_INTERVAL_SECONDS:
+                    with app.app_context():
+                        try:
+                            expire_inactive_sessions()
+                        except Exception as exc:
+                            logger.warning("Falha ao expirar sessões inativas no worker: %s", exc)
+                    last_session_sweep = now_mono
 
                 if authenticated and (now_mono - last_intraday) >= INTRADAY_INTERVAL_SECONDS:
                     with app.app_context():

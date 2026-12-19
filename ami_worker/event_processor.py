@@ -19,6 +19,7 @@ from database.models import (
     Funcionarios,
     HistoricoEstadosTimeline,
     HistoricoLogin,
+    SessaoUsuario,
     TelefoniaCurvasIntraday,
     TelefoniaFilasConfig,
     TelefoniaRamais,
@@ -75,10 +76,12 @@ class AmiEventProcessor:
         redis_client: Optional[Any] = None,
         emit_fn: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         server_name: str = "PABX_PRINCIPAL",
+        disconnect_stale_cb: Optional[Callable[[str, List[str]], None]] = None,
     ) -> None:
         self.redis = redis_client
         self.emit_fn = emit_fn
         self.server_name = server_name
+        self.disconnect_stale_cb = disconnect_stale_cb
         # Cache em memória para reconciliação rápida de QueueStatus e fallback quando Redis estiver ausente
         self._queue_members_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._queues_state: Dict[str, Dict[str, Any]] = {}
@@ -245,6 +248,31 @@ class AmiEventProcessor:
             "status_registro": ramal_cfg.status_registro if ramal_cfg else "offline",
         }
 
+    def _get_member_pause_state(self, ramal: str) -> tuple[bool, Optional[str]]:
+        for members in self._queue_members_snapshot.values():
+            info = members.get(ramal)
+            if info and info.get("paused"):
+                return True, info.get("reason") or "Pausa"
+        existing = self._get_agent_state(ramal) or {}
+        if existing.get("pausedInQueue") or existing.get("globalStatus") == "pause":
+            return True, existing.get("suspendedPauseType") or existing.get("pauseType") or "Pausa"
+        return False, None
+
+    def _list_online_agents_across_sources(self) -> Dict[str, Dict[str, Any]]:
+        merged: Dict[str, Dict[str, Any]] = {}
+        for ramal, state in self._agents_state.items():
+            if state.get("online"):
+                merged[ramal] = dict(state)
+        if self.redis is not None:
+            try:
+                for ramal, raw in self.redis.hgetall(REDIS_KEY_AGENTS).items():
+                    parsed = json.loads(raw)
+                    if parsed.get("online"):
+                        merged[str(ramal)] = parsed
+            except Exception:
+                pass
+        return merged
+
     def _build_agent_payload(
         self,
         ramal: str,
@@ -254,19 +282,34 @@ class AmiEventProcessor:
         queues: Optional[List[str]] = None,
         voice_status_time: Optional[int] = None,
         current_call: Optional[Dict[str, Any]] = None,
+        paused_in_queue: Optional[bool] = None,
+        paused_reason_fallback: Optional[str] = None,
     ) -> Dict[str, Any]:
         op = self._resolve_operator(ramal)
         existing = self._get_agent_state(ramal) or {}
-        now = now_sp()
         now_iso = now_sp_iso()
 
         active_queues = queues if queues is not None else existing.get("activeQueues", [])
         queue_csv = ", ".join(active_queues) if active_queues else op["queue"]
 
+        prev_suspended_reason = existing.get("suspendedPauseType")
+        prev_suspended_at = existing.get("suspendedLastPauseAt")
+
+        if not online or global_status == "idle":
+            effective_paused_in_queue = False
+        elif global_status == "pause":
+            effective_paused_in_queue = True
+        elif paused_in_queue is not None:
+            effective_paused_in_queue = bool(paused_in_queue)
+        else:
+            effective_paused_in_queue = bool(existing.get("pausedInQueue")) or existing.get("globalStatus") == "pause"
+
+        resolved_pause_type = pause_type or prev_suspended_reason or paused_reason_fallback or "Pausa"
+
         if not online:
             atividade = "Desconectado"
         elif global_status == "pause":
-            atividade = f"Pausa ({pause_type or 'Pausa'})"
+            atividade = f"Pausa ({resolved_pause_type})"
         elif global_status in ("busy", "talking", "ringing"):
             atividade = "Chamando" if global_status == "ringing" else "Em Atendimento"
         elif global_status == "acw":
@@ -286,11 +329,18 @@ class AmiEventProcessor:
         if online and global_status == "idle" and existing.get("globalStatus") != "idle":
             last_idle = now_iso
 
-        last_pause = existing.get("lastPauseAt")
-        if online and global_status == "pause" and existing.get("globalStatus") != "pause":
-            last_pause = now_iso
-        elif global_status != "pause":
+        if online and global_status == "pause":
+            last_pause = existing.get("lastPauseAt") or prev_suspended_at or now_iso
+            suspended_reason = None
+            suspended_at = None
+        elif online and global_status in ("busy", "talking", "ringing") and effective_paused_in_queue:
             last_pause = None
+            suspended_reason = existing.get("pauseType") or prev_suspended_reason or paused_reason_fallback or "Pausa"
+            suspended_at = existing.get("lastPauseAt") or prev_suspended_at or now_iso
+        else:
+            last_pause = None
+            suspended_reason = None
+            suspended_at = None
 
         if voice_status_time is None:
             voice_status_time = existing.get("voiceStatusTime", 0) if global_status in ("busy", "talking", "ringing") else 0
@@ -306,7 +356,10 @@ class AmiEventProcessor:
             "state": "available" if (online and global_status == "idle") else global_status,
             "online": online,
             "globalStatus": global_status if online else "offline",
-            "pauseType": pause_type if (online and global_status == "pause") else None,
+            "pauseType": resolved_pause_type if (online and global_status == "pause") else None,
+            "pausedInQueue": effective_paused_in_queue,
+            "suspendedPauseType": suspended_reason,
+            "suspendedLastPauseAt": suspended_at,
             "atividade_atual": atividade,
             "firstLoginAt": first_login,
             "lastLoginAt": last_login,
@@ -527,6 +580,14 @@ class AmiEventProcessor:
         if queue_code not in queues:
             queues.append(queue_code)
 
+        bucket = self._queue_members_snapshot.setdefault(queue_code, {})
+        bucket[ramal] = {
+            "ramal": ramal,
+            "paused": paused,
+            "reason": reason,
+            "dev_status": "1",
+        }
+
         global_status = "pause" if paused else "idle"
         self._open_login_if_needed(op, ts)
         self._transition_timeline(op, global_status, ts, tipo_pausa=reason, motivo_pausa=reason)
@@ -550,6 +611,8 @@ class AmiEventProcessor:
 
         ts = now_sp()
         op = self._resolve_operator(ramal)
+        if queue_code in self._queue_members_snapshot:
+            self._queue_members_snapshot[queue_code].pop(ramal, None)
         existing = self._get_agent_state(ramal) or {}
         queues = [q for q in (existing.get("activeQueues") or []) if q != queue_code]
 
@@ -592,6 +655,21 @@ class AmiEventProcessor:
         if queue_code and queue_code not in queues:
             queues.append(queue_code)
 
+        if queue_code:
+            bucket = self._queue_members_snapshot.setdefault(queue_code, {})
+            prev_info = bucket.get(ramal, {})
+            bucket[ramal] = {
+                "ramal": ramal,
+                "paused": paused,
+                "reason": reason if paused else None,
+                "dev_status": prev_info.get("dev_status", "1"),
+            }
+        else:
+            for members in self._queue_members_snapshot.values():
+                if ramal in members:
+                    members[ramal]["paused"] = paused
+                    members[ramal]["reason"] = reason if paused else None
+
         if paused:
             self._open_login_if_needed(op, ts)
             self._transition_timeline(op, "pause", ts, tipo_pausa=reason, motivo_pausa=reason)
@@ -631,15 +709,24 @@ class AmiEventProcessor:
         if queue_code and queue_code not in queues:
             queues.append(queue_code)
 
+        if queue_code:
+            self._queue_members_snapshot.setdefault(queue_code, {})[ramal] = {
+                "ramal": ramal,
+                "paused": paused,
+                "reason": reason,
+                "dev_status": dev_status or "1",
+            }
+
         if dev_status in DEVICE_STATE_TALKING:
             global_status = "busy"
             voice_ts = existing.get("voiceStatusTime") or int(datetime.now(TZ_SAO_PAULO).timestamp() * 1000)
+        elif paused:
+            # Se o operador está pausado, receber toque direto não o retira da pausa
+            global_status = "pause"
+            voice_ts = 0
         elif dev_status in DEVICE_STATE_RINGING:
             global_status = "ringing"
             voice_ts = existing.get("voiceStatusTime") or int(datetime.now(TZ_SAO_PAULO).timestamp() * 1000)
-        elif paused:
-            global_status = "pause"
-            voice_ts = 0
         elif dev_status in DEVICE_STATE_IDLE:
             global_status = "idle"
             voice_ts = 0
@@ -651,9 +738,11 @@ class AmiEventProcessor:
             ramal=ramal,
             online=True,
             global_status=global_status,
-            pause_type=reason if global_status == "pause" else None,
+            pause_type=reason if (global_status == "pause" or paused) else None,
             queues=queues,
             voice_status_time=voice_ts,
+            paused_in_queue=paused,
+            paused_reason_fallback=reason,
         )
         self._save_agent_redis(ramal, agent_payload)
         if queue_code:
@@ -848,17 +937,32 @@ class AmiEventProcessor:
 
         if ramal:
             op = self._resolve_operator(ramal)
-            self._transition_timeline(op, "idle", ts)
             existing = self._get_agent_state(ramal) or {}
             queues = list(existing.get("activeQueues") or [])
-            agent_payload = self._build_agent_payload(
-                ramal=ramal,
-                online=True,
-                global_status="idle",
-                queues=queues,
-                voice_status_time=0,
-                current_call=None,
-            )
+            still_paused, pause_reason = self._get_member_pause_state(ramal)
+            if still_paused:
+                self._transition_timeline(op, "pause", ts, tipo_pausa=pause_reason, motivo_pausa=pause_reason)
+                agent_payload = self._build_agent_payload(
+                    ramal=ramal,
+                    online=True,
+                    global_status="pause",
+                    pause_type=pause_reason,
+                    queues=queues,
+                    voice_status_time=0,
+                    current_call=None,
+                    paused_in_queue=True,
+                )
+            else:
+                self._transition_timeline(op, "idle", ts)
+                agent_payload = self._build_agent_payload(
+                    ramal=ramal,
+                    online=True,
+                    global_status="idle",
+                    queues=queues,
+                    voice_status_time=0,
+                    current_call=None,
+                    paused_in_queue=False,
+                )
             self._save_agent_redis(ramal, agent_payload)
             self._emit("agent_status_change", agent_payload)
 
@@ -1001,6 +1105,40 @@ class AmiEventProcessor:
         ramal_queues: Dict[str, List[str]] = {}
         ramal_meta: Dict[str, Dict[str, Any]] = {}
 
+        if self.disconnect_stale_cb is not None:
+            candidate_queues: Dict[str, List[str]] = {}
+            unavailable_ramais: set[str] = set()
+            for q_code, members in self._queue_members_snapshot.items():
+                for ramal, info in members.items():
+                    candidate_queues.setdefault(ramal, []).append(q_code)
+                    if info["dev_status"] in DEVICE_STATE_UNAVAILABLE:
+                        unavailable_ramais.add(ramal)
+
+            stale_ramais: set[str] = set()
+            for ramal in unavailable_ramais:
+                ramal_cfg = TelefoniaRamais.query.filter_by(ramal=ramal).first()
+                if not ramal_cfg or not ramal_cfg.usuario_id:
+                    continue
+                has_active_session = (
+                    SessaoUsuario.query.filter(
+                        SessaoUsuario.usuario_id == ramal_cfg.usuario_id,
+                        SessaoUsuario.status == "active",
+                        SessaoUsuario.encerrada_em.is_(None),
+                    ).first()
+                    is not None
+                )
+                if not has_active_session:
+                    stale_ramais.add(ramal)
+
+            for ramal in stale_ramais:
+                q_list = candidate_queues.get(ramal, [])
+                try:
+                    self.disconnect_stale_cb(ramal, q_list)
+                except Exception as exc:
+                    logger.warning("Falha ao remover ramal offline '%s' das filas: %s", ramal, exc)
+                for q_code in q_list:
+                    self._queue_members_snapshot.get(q_code, {}).pop(ramal, None)
+
         for queue_code, members in self._queue_members_snapshot.items():
             q_state = self._get_queue_state(queue_code)
             logged_in = len(members)
@@ -1012,7 +1150,7 @@ class AmiEventProcessor:
             for ramal, info in members.items():
                 ramal_queues.setdefault(ramal, []).append(queue_code)
                 ramal_meta[ramal] = info
-                if info["dev_status"] in DEVICE_STATE_TALKING or info["dev_status"] in DEVICE_STATE_RINGING:
+                if info["dev_status"] in DEVICE_STATE_TALKING or (not info["paused"] and info["dev_status"] in DEVICE_STATE_RINGING):
                     talking_count += 1
                 elif info["paused"]:
                     paused_count += 1
@@ -1042,23 +1180,25 @@ class AmiEventProcessor:
             info = ramal_meta[ramal]
             if info["dev_status"] in DEVICE_STATE_TALKING:
                 st = "busy"
-            elif info["dev_status"] in DEVICE_STATE_RINGING:
-                st = "ringing"
             elif info["paused"]:
                 st = "pause"
+            elif info["dev_status"] in DEVICE_STATE_RINGING:
+                st = "ringing"
             else:
                 st = "idle"
             agent_payload = self._build_agent_payload(
                 ramal=ramal,
                 online=True,
                 global_status=st,
-                pause_type=info["reason"],
+                pause_type=info["reason"] if (st == "pause" or info["paused"]) else None,
                 queues=queues,
+                paused_in_queue=bool(info["paused"]),
+                paused_reason_fallback=info["reason"],
             )
             self._save_agent_redis(ramal, agent_payload)
 
-        # Marca como offline agentes que estavam online mas não constam mais no QueueStatus
-        for ramal, prev_agent in list(self._agents_state.items()):
+        # Marca como offline agentes (inclusive chaves otimistas no Redis) que não constam mais em filas do Asterisk
+        for ramal, prev_agent in self._list_online_agents_across_sources().items():
             if prev_agent.get("online") and ramal not in ramal_queues:
                 op = self._resolve_operator(ramal)
                 self._transition_timeline(op, "offline", ts, close_only=True)
@@ -1069,6 +1209,7 @@ class AmiEventProcessor:
                     global_status="offline",
                     pause_type=None,
                     queues=[],
+                    paused_in_queue=False,
                 )
                 self._save_agent_redis(ramal, offline_payload)
                 self._emit("agent_status_change", offline_payload)
