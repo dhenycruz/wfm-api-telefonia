@@ -819,6 +819,124 @@ class TestTelephonyPhase1(unittest.TestCase):
             self.assertIsNone(carla_after.get("pauseType"))
             self.assertIn(("1003", ["atendimento_n1"]), removed_calls)
 
+    def test_staff_internal_extension_and_internal_calls_report(self):
+        with app.app_context():
+            resp_adm = self.client.post(
+                "/api/login",
+                json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+            )
+            admin_headers = {"Authorization": f"Bearer {resp_adm.get_json()['token']}"}
+
+            # 1. Cadastra supervisor/staff com ramal WebRTC interno automatico sem entrar em filas
+            with patch("services.telephony_service.open_ami_client"):
+                resp_sup = self.client.post(
+                    "/api/usuarios",
+                    json={
+                        "matricula": "SUP002",
+                        "nome": "Henrique Bastos",
+                        "login": "henrique.sup",
+                        "senha": "sup123456",
+                        "perfil": "supervisor",
+                        "ramal": "auto",
+                        "queues": [],
+                        "celula": "Supervisão N1",
+                        "canal": "Gestão",
+                        "criar_no_rh": True,
+                    },
+                    headers=admin_headers,
+                )
+            self.assertEqual(resp_sup.status_code, 201)
+            sup_json = resp_sup.get_json()
+            sup_ramal = sup_json["ramal"]
+            self.assertTrue(sup_ramal)
+            ramal_obj = TelefoniaRamais.query.filter_by(ramal=sup_ramal).first()
+            self.assertIsNotNone(ramal_obj)
+            self.assertEqual(ramal_obj.queues or "", "")
+
+            # Nao polui painel WFM /api/telefonia/agentes enquanto estiver sem fila,
+            # mas retorna estacao para usar WebRTC interno e aparece em /telefonia/supervisor/operadores como supervisores
+            ag_resp = self.client.get("/api/telefonia/agentes", headers=admin_headers)
+            self.assertEqual(ag_resp.status_code, 200)
+            ag_ramais = {row.get("ramal") for row in ag_resp.get_json().get("rows", [])}
+            self.assertNotIn(sup_ramal, ag_ramais)
+
+            team_resp = self.client.get("/api/telefonia/supervisor/operadores", headers=admin_headers)
+            self.assertEqual(team_resp.status_code, 200)
+            sup_item = next(item for item in team_resp.get_json() if item["ramal"] == sup_ramal)
+            self.assertEqual(sup_item["categoria_perfil"], "supervisores")
+
+            # Supervisor consegue buscar /api/telefonia/estacao para registrar SIP WebRTC interno
+            resp_sup_login = self.client.post(
+                "/api/login",
+                json={"login": "henrique.sup", "senha": "sup123456"},
+            )
+            sup_headers = {"Authorization": f"Bearer {resp_sup_login.get_json()['token']}"}
+            station_resp = self.client.get("/api/telefonia/estacao", headers=sup_headers)
+            self.assertEqual(station_resp.status_code, 200)
+            self.assertEqual(station_resp.get_json()["ramal"], sup_ramal)
+
+            # 2. Simula ligacao interna direta (ramal sup -> 1001) e ligacao de fila, validando calls_report
+            self.processor.process_event({
+                "Event": "DialBegin",
+                "Context": "from-internal",
+                "Channel": f"PJSIP/{sup_ramal}-00000021",
+                "DestChannel": "PJSIP/1001-00000022",
+                "Uniqueid": "1734600001.1",
+                "Linkedid": "1734600001.1",
+                "DestUniqueid": "1734600001.2",
+                "CallerIDNum": sup_ramal,
+                "CallerIDName": "Henrique Bastos",
+                "DestCallerIDNum": "1001",
+                "Exten": "1001",
+            })
+            self.processor.process_event({
+                "Event": "DialEnd",
+                "Uniqueid": "1734600001.1",
+                "Linkedid": "1734600001.1",
+                "DialStatus": "ANSWER",
+            })
+            from datetime import timedelta
+            int_row = CallsReport.query.filter_by(uniqueid="1734600001.1").first()
+            int_row.queuecallerleaveat = int_row.queuecallerleaveat - timedelta(seconds=12)
+            db.session.commit()
+            self.processor.process_event({
+                "Event": "Hangup",
+                "Uniqueid": "1734600001.2",
+                "Linkedid": "1734600001.1",
+            })
+
+            # Second internal call (nao atendida)
+            self.processor.process_event({
+                "Event": "DialBegin",
+                "Context": "from-internal",
+                "Channel": f"PJSIP/{sup_ramal}-00000023",
+                "DestChannel": "PJSIP/1002-00000024",
+                "Uniqueid": "1734600002.1",
+                "Linkedid": "1734600002.1",
+                "CallerIDNum": sup_ramal,
+                "DestCallerIDNum": "1002",
+                "Exten": "1002",
+            })
+            self.processor.process_event({
+                "Event": "DialEnd",
+                "Uniqueid": "1734600002.1",
+                "Linkedid": "1734600002.1",
+                "DialStatus": "NOANSWER",
+            })
+
+            rep_internal = self.client.get("/api/calls_report?type=internal", headers=admin_headers)
+            self.assertEqual(rep_internal.status_code, 200)
+            rep_data = rep_internal.get_json()
+            self.assertEqual(rep_data["total_registros"], 2)
+            # Chamadas internas nao devem contaminar agregados de fila (queuecallerjoinat == None)
+            self.assertEqual(rep_data["assigned"]["true"], 0)
+            by_uid = {item["uniqueid"]: item for item in rep_data["data"]}
+            self.assertEqual(by_uid["1734600001.1"]["status_calculado"], "Atendida")
+            self.assertEqual(by_uid["1734600001.1"]["connectedlinenum"], "1001")
+            self.assertGreaterEqual(by_uid["1734600001.1"]["duracao_falada_segundos"], 12)
+            self.assertEqual(by_uid["1734600002.1"]["status_calculado"], "Não Atendida")
+            self.assertEqual(by_uid["1734600002.1"]["disposition"], "NO ANSWER")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,7 @@ class AmiEventProcessor:
         self._queues_state: Dict[str, Dict[str, Any]] = {}
         self._agents_state: Dict[str, Dict[str, Any]] = {}
         self._active_calls: Dict[str, Dict[str, Any]] = {}
+        self._internal_calls: Dict[str, Dict[str, Any]] = {}
         self._events_count = 0
 
     def _emit(self, event_name: str, payload: Dict[str, Any]) -> None:
@@ -497,6 +498,9 @@ class AmiEventProcessor:
         handler = {
             "ContactStatus": self._on_contact_status,
             "PeerStatus": self._on_peer_status,
+            "DialBegin": self._on_dial_begin,
+            "DialEnd": self._on_dial_end,
+            "Hangup": self._on_hangup,
             "QueueMemberAdded": self._on_queue_member_added,
             "QueueMemberRemoved": self._on_queue_member_removed,
             "QueueMemberPause": self._on_queue_member_pause,
@@ -550,6 +554,251 @@ class AmiEventProcessor:
         if agent:
             agent["status_registro"] = reg_status
             self._save_agent_redis(ramal, agent)
+
+    def _is_queue_call_context(self, uniqueid: str, linkedid: str) -> bool:
+        if uniqueid in self._active_calls:
+            return True
+        if linkedid:
+            if linkedid in self._active_calls:
+                return True
+            for c in self._active_calls.values():
+                if (c.get("linkedid") or "") == linkedid:
+                    return True
+        existing_inbound = (
+            CallsReport.query.filter(
+                ((CallsReport.uniqueid == uniqueid) | (CallsReport.linkedid == linkedid))
+                & (CallsReport.type == "inbound")
+            ).first()
+            if linkedid
+            else CallsReport.query.filter_by(uniqueid=uniqueid, type="inbound").first()
+        )
+        return existing_inbound is not None
+
+    def _find_internal_call(self, uniqueid: str, linkedid: str) -> tuple[Optional[Dict[str, Any]], Optional[CallsReport]]:
+        info = self._internal_calls.get(uniqueid)
+        if not info:
+            for item in self._internal_calls.values():
+                if uniqueid and item.get("dest_uniqueid") == uniqueid:
+                    info = item
+                    break
+                if linkedid and item.get("linkedid") == linkedid:
+                    info = item
+                    break
+        target_uid = info["uniqueid"] if info else uniqueid
+        call_row = CallsReport.query.filter_by(uniqueid=target_uid, type="internal").first()
+        if not call_row and linkedid:
+            call_row = CallsReport.query.filter_by(linkedid=linkedid, type="internal").first()
+        return info, call_row
+
+    def _on_dial_begin(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        linkedid = (event.get("Linkedid") or uniqueid).strip()
+        channel = (event.get("Channel") or "").strip()
+        if not uniqueid or channel.startswith("Local/"):
+            return
+
+        context = (event.get("Context") or "").strip()
+        exten = (event.get("Exten") or "").strip()
+        application = (event.get("Application") or "").strip()
+        if application == "AppQueue" or context.startswith("ura-") or exten in ("*43", "7000"):
+            return
+        if self._is_queue_call_context(uniqueid, linkedid):
+            return
+
+        dest_channel = (event.get("DestChannel") or "").strip()
+        dial_string = (event.get("DialString") or "").strip()
+        dest_ramal = (
+            extract_ramal_from_interface(dest_channel)
+            or (event.get("DestCallerIDNum") or "").strip()
+            or extract_ramal_from_interface(dial_string)
+            or exten
+        )
+        caller_ramal = (event.get("CallerIDNum") or "").strip() or extract_ramal_from_interface(channel)
+        if not dest_ramal:
+            return
+
+        dest_cfg = TelefoniaRamais.query.filter_by(ramal=dest_ramal).first()
+        if not dest_cfg and context != "from-internal":
+            return
+        # Ignora discagem direta para ramal de acesso a fila (6001..6004 etc.)
+        if TelefoniaFilasConfig.query.filter_by(ramal_acesso=dest_ramal).first():
+            return
+
+        ts = now_sp()
+        caller_op = self._resolve_operator(caller_ramal) if caller_ramal else None
+        dest_op = self._resolve_operator(dest_ramal)
+        raw_caller_name = (event.get("CallerIDName") or "").strip()
+        caller_name = (
+            raw_caller_name
+            if raw_caller_name and raw_caller_name.lower() not in ("unknown", "<unknown>")
+            else (caller_op["fullname"] if caller_op else caller_ramal)
+        )
+        dest_name = dest_op["fullname"] if dest_op else ((event.get("DestCallerIDName") or "").strip() or dest_ramal)
+
+        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        if not call_row:
+            call_row = CallsReport(
+                uniqueid=uniqueid,
+                linkedid=linkedid or uniqueid,
+                type="internal",
+                calleridnum=caller_ramal or None,
+                calleridname=caller_name,
+                connectedlinenum=dest_ramal,
+                connectedlinename=dest_name,
+                lastassignedto=dest_op["matricula"] if dest_op else None,
+                channel=channel or None,
+                context=context or None,
+                exten=exten or dest_ramal,
+                queue=None,
+                queuecallerjoinat=None,
+                assigned=False,
+                queuecallerabandon=False,
+                queuecallercomplete=False,
+                queuecallerexit=False,
+                disposition="RINGING",
+                createdat=ts,
+                updatedat=ts,
+            )
+            db.session.add(call_row)
+        else:
+            call_row.type = "internal"
+            call_row.connectedlinenum = dest_ramal
+            call_row.connectedlinename = dest_name
+            call_row.disposition = "RINGING"
+            call_row.updatedat = ts
+
+        self._internal_calls[uniqueid] = {
+            "uniqueid": uniqueid,
+            "linkedid": linkedid or uniqueid,
+            "dest_uniqueid": (event.get("DestUniqueid") or "").strip(),
+            "caller": caller_ramal,
+            "callee": dest_ramal,
+            "started_at": ts,
+            "answered_at": None,
+            "ended": False,
+        }
+        self._emit(
+            "call_event",
+            {
+                "event": "internal_ringing",
+                "uniqueid": uniqueid,
+                "calleridnum": caller_ramal,
+                "calleridname": caller_name,
+                "ramal": dest_ramal,
+                "timestamp": ts.isoformat(),
+            },
+        )
+
+    def _on_dial_end(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        linkedid = (event.get("Linkedid") or uniqueid).strip()
+        if not uniqueid:
+            return
+        info, call_row = self._find_internal_call(uniqueid, linkedid)
+        if not call_row:
+            return
+
+        ts = now_sp()
+        dial_status = (event.get("DialStatus") or "").strip().upper()
+        started_at = (info.get("started_at") if info else None) or call_row.createdat or ts
+        ring_sec = max(0, int((ts - started_at).total_seconds()))
+
+        if dial_status == "ANSWER":
+            if info:
+                info["answered_at"] = ts
+            call_row.holdtime = ring_sec
+            call_row.queuecallerleaveat = ts
+            call_row.assigned = True
+            call_row.disposition = "ANSWERED"
+            call_row.updatedat = ts
+            self._emit(
+                "call_event",
+                {
+                    "event": "internal_connected",
+                    "uniqueid": call_row.uniqueid,
+                    "calleridnum": call_row.calleridnum,
+                    "ramal": call_row.connectedlinenum,
+                    "holdtime": ring_sec,
+                    "timestamp": ts.isoformat(),
+                },
+            )
+        else:
+            mapped_disp = (
+                "BUSY"
+                if dial_status == "BUSY"
+                else "NO ANSWER"
+                if dial_status in ("CANCEL", "NOANSWER")
+                else (dial_status or "NO ANSWER")
+            )
+            call_row.holdtime = ring_sec
+            call_row.assigned = False
+            call_row.disposition = mapped_disp
+            call_row.queuecallerexit = True
+            call_row.queuecallerexitat = ts
+            call_row.queuecallerexitreason = dial_status or mapped_disp
+            call_row.updatedat = ts
+            if info:
+                info["ended"] = True
+            self._emit(
+                "call_event",
+                {
+                    "event": "internal_missed",
+                    "uniqueid": call_row.uniqueid,
+                    "calleridnum": call_row.calleridnum,
+                    "ramal": call_row.connectedlinenum,
+                    "disposition": mapped_disp,
+                    "holdtime": ring_sec,
+                    "timestamp": ts.isoformat(),
+                },
+            )
+
+    def _on_hangup(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        linkedid = (event.get("Linkedid") or uniqueid).strip()
+        if not uniqueid:
+            return
+        info, call_row = self._find_internal_call(uniqueid, linkedid)
+        if not call_row:
+            return
+
+        if info:
+            self._internal_calls.pop(info["uniqueid"], None)
+            if info.get("ended"):
+                return
+
+        if call_row.queuecallercomplete or call_row.queuecallerexit:
+            return
+
+        ts = now_sp()
+        if call_row.disposition == "ANSWERED" or (info and info.get("answered_at")):
+            answered_at = (info.get("answered_at") if info else None) or call_row.queuecallerleaveat or call_row.createdat or ts
+            talk_sec = max(0, int((ts - answered_at).total_seconds()))
+            call_row.queuecallercomplete = True
+            call_row.queuecallercompleteat = ts
+            call_row.assigned = True
+            call_row.disposition = "ANSWERED"
+            call_row.updatedat = ts
+            self._emit(
+                "call_event",
+                {
+                    "event": "internal_completed",
+                    "uniqueid": call_row.uniqueid,
+                    "calleridnum": call_row.calleridnum,
+                    "ramal": call_row.connectedlinenum,
+                    "talktime": talk_sec,
+                    "holdtime": call_row.holdtime or 0,
+                    "timestamp": ts.isoformat(),
+                },
+            )
+        else:
+            started_at = (info.get("started_at") if info else None) or call_row.createdat or ts
+            call_row.holdtime = max(0, int((ts - started_at).total_seconds()))
+            call_row.assigned = False
+            call_row.disposition = "NO ANSWER"
+            call_row.queuecallerexit = True
+            call_row.queuecallerexitat = ts
+            call_row.queuecallerexitreason = (event.get("Cause-txt") or "HANGUP").strip()
+            call_row.updatedat = ts
             self._emit("agent_status_change", agent)
 
     def _on_peer_status(self, event: Dict[str, str]) -> None:

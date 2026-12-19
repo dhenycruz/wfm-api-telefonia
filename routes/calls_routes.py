@@ -23,7 +23,9 @@ def get_calls_report():
     try:
         # Filtros básicos
         queue = request.args.get('queue')
+        call_type = request.args.get('type')
         uniqueid = request.args.get('uniqueid')
+        calleridnum = request.args.get('calleridnum')
         connectedlinename = request.args.get('connectedlinename')
         transfertype = request.args.get('transfertype')
         
@@ -46,8 +48,12 @@ def get_calls_report():
         # Aplicação dos Filtros
         if queue:
             query = query.filter(CallsReport.queue == queue)
+        if call_type:
+            query = query.filter(CallsReport.type == call_type)
         if uniqueid:
             query = query.filter(CallsReport.uniqueid == uniqueid)
+        if calleridnum:
+            query = query.filter(CallsReport.calleridnum == calleridnum)
         if connectedlinename:
             query = query.filter(CallsReport.connectedlinename.ilike(f"%{connectedlinename}%"))
         if transfertype:
@@ -183,6 +189,13 @@ def get_calls_report():
             status_chamada = "Desconhecido"
             if call.queuecallercomplete:
                 status_chamada = "Atendida"
+            elif call.type == "internal":
+                if call.disposition == "BUSY":
+                    status_chamada = "Ocupado"
+                elif call.disposition == "RINGING":
+                    status_chamada = "Chamando"
+                else:
+                    status_chamada = "Não Atendida"
             elif (call.queuecallerabandon and 
                   call.queuecallerexitreason == 'ABANDONED' and 
                   not call.queuecallercomplete and 
@@ -208,9 +221,14 @@ def get_calls_report():
                  delta = call.queuecallerleaveat - call.queuecallerjoinat
                  duracao_fila = int(delta.total_seconds())
             
+            duracao_falada = 0
+            if call.queuecallercompleteat and call.queuecallerleaveat:
+                duracao_falada = max(0, int((call.queuecallercompleteat - call.queuecallerleaveat).total_seconds()))
+
             data['status_calculado'] = status_chamada
             data['fila_destino_transferencia'] = fila_destino
             data['duracao_fila_segundos'] = duracao_fila
+            data['duracao_falada_segundos'] = duracao_falada
             
             results.append(data)
 

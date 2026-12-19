@@ -197,6 +197,7 @@ def get_live_agents_payload() -> Dict[str, Any]:
             pass
 
     ramais = TelefoniaRamais.query.filter_by(ativo=True).order_by(TelefoniaRamais.ramal).all()
+    users_by_id = {u.id: u for u in Usuarios.query.all()}
     funcionarios = {
         str(f.matricula).strip(): f
         for f in Funcionarios.query.filter(Funcionarios.status_atual == "Ativo").all()
@@ -211,8 +212,16 @@ def get_live_agents_payload() -> Dict[str, Any]:
         mat = (r.matricula or "").strip()
         if mat:
             seen_matriculas.add(mat)
+        user_obj = users_by_id.get(r.usuario_id) if r.usuario_id else None
         raw_live = redis_agents_by_ramal.get(r.ramal) or (redis_agents_by_mat.get(mat) if mat else None)
         live = sanitize_live_agent_state(raw_live) if raw_live else None
+
+        is_agent_role = (classify_profile_category(user_obj.perfil) == "agents") if user_obj else True
+        has_assigned_queues = bool((r.queues or "").strip())
+        has_live_queues = bool(live and (live.get("activeQueues") or []))
+        if not is_agent_role and not has_assigned_queues and not has_live_queues:
+            continue
+
         if live:
             rows.append(live)
             continue
@@ -789,6 +798,7 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
                 "usuario_nome": user_obj.nome if user_obj else None,
                 "usuario_login": user_obj.login if user_obj else None,
                 "perfil": user_obj.perfil if user_obj else None,
+                "categoria_perfil": classify_profile_category(user_obj.perfil) if user_obj else "agents",
                 "matricula": mat or None,
                 "supervisor": func_obj.supervisor if func_obj else None,
                 "equipe": func_obj.equipe if func_obj else (user_obj.equipe_filtro if user_obj else None),
