@@ -66,7 +66,8 @@ def _find_recording_file(uniqueid: str | None, linkedid: str | None = None) -> P
                 resolved = candidate.resolve()
                 if resolved.parent != base_resolved:
                     continue
-                if resolved.is_file() and resolved.stat().st_size > 0:
+                min_bytes = 128 if ext == ".wav" else 1
+                if resolved.is_file() and resolved.stat().st_size > min_bytes:
                     return resolved
             except OSError:
                 continue

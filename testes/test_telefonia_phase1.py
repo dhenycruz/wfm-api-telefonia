@@ -1104,8 +1104,18 @@ class TestTelephonyPhase1(unittest.TestCase):
                 os.environ, {"ASTERISK_RECORDINGS_DIR": rec_dir}
             ):
                 wav_path = Path(rec_dir, "1734700099.1.wav")
-                wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+                wav_bytes = (
+                    b"RIFF\xa4\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+                    + b"\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x80\x00\x00\x00"
+                    + (b"\x01\x00" * 64)
+                )
                 wav_path.write_bytes(wav_bytes)
+
+                # Arquivo WAV apenas com cabecalho vazio (44 bytes de MixMonitor ,b sem atendimento) nao deve aparecer como gravacao tocavel
+                empty_hdr_path = Path(rec_dir, "1734700099.empty.wav")
+                empty_hdr_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
+                from routes.calls_routes import _find_recording_file
+                self.assertIsNone(_find_recording_file("1734700099.empty"))
 
                 # Operador NAO enxerga URL/existencia de gravacao nem pode baixar audio (403)
                 rep_op = self.client.get("/api/calls_report?type=internal", headers=op_headers)
