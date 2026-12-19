@@ -120,12 +120,14 @@ services:
       ASTERISK_AMI_USER: ${ASTERISK_AMI_USER:-wfm_ami}
       ASTERISK_AMI_SECRET: ${ASTERISK_AMI_SECRET:-troque_esta_senha_ami}
       ASTERISK_CUSTOM_DIR: /etc/asterisk/custom
+      ASTERISK_RECORDINGS_DIR: /var/spool/asterisk/monitor
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./:/app
       - wfm_telefonia_data:/app/data
       - asterisk_custom_config:/etc/asterisk/custom
+      - asterisk_recordings:/var/spool/asterisk/monitor:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:${WFM_API_PORT:-5002}/health || exit 1"]
       interval: 20s

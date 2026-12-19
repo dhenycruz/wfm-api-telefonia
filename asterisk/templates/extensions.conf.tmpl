@@ -14,29 +14,34 @@ exten => *43,1,NoOp(Teste de Eco WebRTC - ${CALLERID(all)})
  same => n,Echo()
  same => n,Hangup()
 
-; Chamadas diretas entre ramais WebRTC (1000-1999)
+; Chamadas diretas entre ramais WebRTC (1000-1999) com gravacao quando atendida
 exten => _1XXX,1,NoOp(Chamada interna para ramal ${EXTEN})
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
  same => n,Dial(PJSIP/${EXTEN},30,tT)
  same => n,Hangup()
 
 ; Acesso direto às filas para teste interno (6001..6004)
 exten => 6001,1,NoOp(Entrada direta fila atendimento_n1)
  same => n,Answer()
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
  same => n,Queue(atendimento_n1,t,,,300)
  same => n,Hangup()
 
 exten => 6002,1,NoOp(Entrada direta fila suporte_n2)
  same => n,Answer()
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
  same => n,Queue(suporte_n2,t,,,300)
  same => n,Hangup()
 
 exten => 6003,1,NoOp(Entrada direta fila retencao)
  same => n,Answer()
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
  same => n,Queue(retencao,t,,,300)
  same => n,Hangup()
 
 exten => 6004,1,NoOp(Entrada direta fila comercial)
  same => n,Answer()
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
  same => n,Queue(comercial,t,,,300)
  same => n,Hangup()
 
@@ -62,19 +67,24 @@ exten => s,1,NoOp(URA Principal - Entrada ${CALLERID(num)})
  same => n,Background(beep)
  same => n,WaitExten(5)
 
-exten => 1,1,Queue(atendimento_n1,t,,,300)
+exten => 1,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Queue(atendimento_n1,t,,,300)
  same => n,Hangup()
 
-exten => 2,1,Queue(suporte_n2,t,,,300)
+exten => 2,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Queue(suporte_n2,t,,,300)
  same => n,Hangup()
 
-exten => 3,1,Queue(retencao,t,,,300)
+exten => 3,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Queue(retencao,t,,,300)
  same => n,Hangup()
 
-exten => 4,1,Queue(comercial,t,,,300)
+exten => 4,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Queue(comercial,t,,,300)
  same => n,Hangup()
 
-exten => t,1,Queue(atendimento_n1,t,,,300)
+exten => t,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Queue(atendimento_n1,t,,,300)
  same => n,Hangup()
 
 exten => i,1,Playback(beep)

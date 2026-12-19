@@ -102,6 +102,7 @@ class Config:
     ASTERISK_TURN_URL = os.getenv('ASTERISK_TURN_URL', '')
     ASTERISK_TURN_USER = os.getenv('ASTERISK_TURN_USER', '')
     ASTERISK_TURN_CREDENTIAL = os.getenv('ASTERISK_TURN_CREDENTIAL', '')
+    ASTERISK_RECORDINGS_DIR = os.getenv('ASTERISK_RECORDINGS_DIR', '/var/spool/asterisk/monitor')
     TELEPHONY_LIVE_TTL_SECONDS = int(os.getenv('TELEPHONY_LIVE_TTL_SECONDS', '30'))
 
     # Sessões do painel

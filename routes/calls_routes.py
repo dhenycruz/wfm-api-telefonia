@@ -1,11 +1,76 @@
-from flask import Blueprint, request, jsonify
-from database.models import CallsReport
-from database.connection import db
+import os
+import re
 from datetime import datetime, timedelta
+from pathlib import Path
 
-from sqlalchemy import func
+from flask import Blueprint, g, jsonify, request, send_file
+from sqlalchemy import func, or_
+
+from config import Config
+from database.connection import db
+from database.models import CallsReport
+from services.auth_middleware import require_profiles
 
 calls_bp = Blueprint('calls_bp', __name__)
+
+RECORDING_ALLOWED_PROFILES = {
+    'dev',
+    'planejamento_trafego',
+    'admin',
+    'administrador',
+    'gerencial',
+    'coordenacao',
+    'coordenador',
+    'supervisor',
+    'supervisor_treinamento',
+}
+SAFE_UID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+AUDIO_EXTENSIONS = ('.wav', '.gsm', '.ogg', '.mp3')
+MIME_BY_SUFFIX = {
+    '.wav': 'audio/wav',
+    '.gsm': 'audio/x-gsm',
+    '.ogg': 'audio/ogg',
+    '.mp3': 'audio/mpeg',
+}
+
+
+def _can_access_recordings() -> bool:
+    perfil = str(getattr(g, 'perfil', None) or '').strip().lower()
+    return perfil in RECORDING_ALLOWED_PROFILES
+
+
+def _recordings_base_dir() -> Path:
+    raw = os.getenv('ASTERISK_RECORDINGS_DIR') or getattr(Config, 'ASTERISK_RECORDINGS_DIR', '/var/spool/asterisk/monitor')
+    return Path(raw)
+
+
+def _find_recording_file(uniqueid: str | None, linkedid: str | None = None) -> Path | None:
+    base_dir = _recordings_base_dir()
+    if not base_dir.exists() or not base_dir.is_dir():
+        return None
+    try:
+        base_resolved = base_dir.resolve()
+    except OSError:
+        return None
+
+    candidates = []
+    for token in (uniqueid, linkedid):
+        clean = str(token or '').strip()
+        if clean and SAFE_UID_RE.match(clean) and '..' not in clean and clean not in candidates:
+            candidates.append(clean)
+
+    for token in candidates:
+        for ext in AUDIO_EXTENSIONS:
+            candidate = base_resolved / f"{token}{ext}"
+            try:
+                resolved = candidate.resolve()
+                if resolved.parent != base_resolved:
+                    continue
+                if resolved.is_file() and resolved.stat().st_size > 0:
+                    return resolved
+            except OSError:
+                continue
+    return None
 
 def format_seconds(seconds):
     """Formata segundos para HH:MM:SS"""
@@ -26,6 +91,9 @@ def get_calls_report():
         call_type = request.args.get('type')
         uniqueid = request.args.get('uniqueid')
         calleridnum = request.args.get('calleridnum')
+        ramal = request.args.get('ramal')
+        disposition = request.args.get('disposition')
+        busca = (request.args.get('busca') or '').strip()
         connectedlinename = request.args.get('connectedlinename')
         transfertype = request.args.get('transfertype')
         
@@ -54,6 +122,22 @@ def get_calls_report():
             query = query.filter(CallsReport.uniqueid == uniqueid)
         if calleridnum:
             query = query.filter(CallsReport.calleridnum == calleridnum)
+        if ramal:
+            query = query.filter(or_(CallsReport.calleridnum == ramal, CallsReport.connectedlinenum == ramal))
+        if disposition:
+            query = query.filter(CallsReport.disposition == disposition)
+        if busca:
+            like = f"%{busca}%"
+            query = query.filter(
+                or_(
+                    CallsReport.calleridnum.ilike(like),
+                    CallsReport.calleridname.ilike(like),
+                    CallsReport.connectedlinenum.ilike(like),
+                    CallsReport.connectedlinename.ilike(like),
+                    CallsReport.queue.ilike(like),
+                    CallsReport.uniqueid.ilike(like),
+                )
+            )
         if connectedlinename:
             query = query.filter(CallsReport.connectedlinename.ilike(f"%{connectedlinename}%"))
         if transfertype:
@@ -96,7 +180,7 @@ def get_calls_report():
         # total: count(assigned=True)
         # total_tempo_falado: Soma(TalkTime) assigned=True
 
-        from sqlalchemy import or_, case
+        from sqlalchemy import case
         
         # Definição de Coluna de Fim (End Time)
         end_time_col = func.coalesce(
@@ -172,6 +256,25 @@ def get_calls_report():
         total_tempo_falado_str = format_seconds(total_seconds_falado)
 
         # Ordenação padrão: mais recentes primeiro
+        internal_rows = (
+            query.filter(CallsReport.type == 'internal')
+            .with_entities(
+                CallsReport.queuecallercomplete,
+                CallsReport.queuecallerleaveat,
+                CallsReport.queuecallercompleteat,
+            )
+            .all()
+        )
+        internal_total = len(internal_rows)
+        internal_answered = 0
+        internal_talk_sec = 0
+        for row in internal_rows:
+            if row.queuecallercomplete:
+                internal_answered += 1
+            if row.queuecallerleaveat and row.queuecallercompleteat:
+                internal_talk_sec += max(0, int((row.queuecallercompleteat - row.queuecallerleaveat).total_seconds()))
+        internal_tma_sec = (internal_talk_sec / internal_answered) if internal_answered > 0 else 0
+
         query = query.order_by(CallsReport.createdat.desc())
         
         # Paginação simples
@@ -180,6 +283,7 @@ def get_calls_report():
         
         pagination = query.paginate(page=page, per_page=per_page, error_out=False)
         calls = pagination.items
+        can_listen = _can_access_recordings()
 
         results = []
         for call in calls:
@@ -229,6 +333,9 @@ def get_calls_report():
             data['fila_destino_transferencia'] = fila_destino
             data['duracao_fila_segundos'] = duracao_fila
             data['duracao_falada_segundos'] = duracao_falada
+            rec_path = _find_recording_file(call.uniqueid, call.linkedid) if can_listen else None
+            data['has_recording'] = bool(rec_path)
+            data['recording_url'] = f"/api/calls_report/{call.uniqueid}/recording" if rec_path else None
             
             results.append(data)
 
@@ -237,6 +344,14 @@ def get_calls_report():
             'current_page': page,
             'pages': pagination.pages,
             'total_registros': pagination.total, # Total da paginação (Geral)
+            'pode_ouvir_gravacao': can_listen,
+            'internal_summary': {
+                'total': internal_total,
+                'answered': internal_answered,
+                'missed': max(0, internal_total - internal_answered),
+                'total_tempo_falado': format_seconds(internal_talk_sec),
+                'tma': format_seconds(internal_tma_sec),
+            },
             
             # Métricas Solicitadas
             'assigned': {
@@ -258,3 +373,35 @@ def get_calls_report():
     except Exception as e:
         print(f"Erro ao buscar report chamadas: {e}")
         return jsonify({'error': 'Erro interno ao processar requisição'}), 500
+
+
+@calls_bp.route('/calls_report/<string:uniqueid>/recording', methods=['GET'])
+@require_profiles(
+    'supervisor',
+    'supervisor_treinamento',
+    'coordenacao',
+    'coordenador',
+    'gerencial',
+    'admin',
+    'administrador',
+    'planejamento_trafego',
+)
+def get_call_recording(uniqueid: str):
+    clean_uid = str(uniqueid or '').strip()
+    if not clean_uid or not SAFE_UID_RE.match(clean_uid) or '..' in clean_uid:
+        return jsonify({'erro': 'Identificador de chamada inválido.'}), 400
+
+    call = CallsReport.query.filter_by(uniqueid=clean_uid).first()
+    rec_path = _find_recording_file(clean_uid, call.linkedid if call else None)
+    if not rec_path:
+        return jsonify({'erro': 'Gravação de áudio não encontrada para esta chamada.'}), 404
+
+    as_download = request.args.get('download') in ('1', 'true', 'True')
+    mimetype = MIME_BY_SUFFIX.get(rec_path.suffix.lower(), 'audio/wav')
+    return send_file(
+        rec_path,
+        mimetype=mimetype,
+        as_attachment=as_download,
+        download_name=f"ligacao_{clean_uid}{rec_path.suffix.lower()}",
+        conditional=True,
+    )

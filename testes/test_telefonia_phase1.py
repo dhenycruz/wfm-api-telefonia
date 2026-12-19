@@ -1059,6 +1059,91 @@ class TestTelephonyPhase1(unittest.TestCase):
                     200,
                 )
 
+    def test_call_recordings_access_control_and_mixmonitor_config(self):
+        import tempfile
+
+        with app.app_context():
+            # Cria ligacao interna concluida no banco
+            self.processor.process_event({
+                "Event": "DialBegin",
+                "Context": "from-internal",
+                "Channel": "PJSIP/1001-00000031",
+                "DestChannel": "PJSIP/1002-00000032",
+                "Uniqueid": "1734700099.1",
+                "Linkedid": "1734700099.1",
+                "CallerIDNum": "1001",
+                "CallerIDName": "Ana Paula Costa",
+                "DestCallerIDNum": "1002",
+                "Exten": "1002",
+            })
+            self.processor.process_event({
+                "Event": "DialEnd",
+                "Uniqueid": "1734700099.1",
+                "Linkedid": "1734700099.1",
+                "DialStatus": "ANSWER",
+            })
+            self.processor.process_event({
+                "Event": "Hangup",
+                "Uniqueid": "1734700099.1",
+                "Linkedid": "1734700099.1",
+            })
+
+            resp_op = self.client.post(
+                "/api/login",
+                json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+            )
+            op_headers = {"Authorization": f"Bearer {resp_op.get_json()['token']}"}
+
+            resp_sup = self.client.post(
+                "/api/login",
+                json={"login": "supervisor", "senha": os.getenv("WFM_SUP_DEFAULT_PASSWORD", "sup123456")},
+            )
+            sup_headers = {"Authorization": f"Bearer {resp_sup.get_json()['token']}"}
+
+            with tempfile.TemporaryDirectory() as rec_dir, patch.dict(
+                os.environ, {"ASTERISK_RECORDINGS_DIR": rec_dir}
+            ):
+                wav_path = Path(rec_dir, "1734700099.1.wav")
+                wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+                wav_path.write_bytes(wav_bytes)
+
+                # Operador NAO enxerga URL/existencia de gravacao nem pode baixar audio (403)
+                rep_op = self.client.get("/api/calls_report?type=internal", headers=op_headers)
+                self.assertEqual(rep_op.status_code, 200)
+                op_json = rep_op.get_json()
+                self.assertFalse(op_json["pode_ouvir_gravacao"])
+                self.assertFalse(op_json["data"][0]["has_recording"])
+                self.assertIsNone(op_json["data"][0]["recording_url"])
+
+                self.assertEqual(
+                    self.client.get("/api/calls_report/1734700099.1/recording", headers=op_headers).status_code,
+                    403,
+                )
+
+                # Supervisor+ enxerga gravacao, filtra por busca e faz streaming/download (200)
+                rep_sup = self.client.get("/api/calls_report?busca=1734700099", headers=sup_headers)
+                self.assertEqual(rep_sup.status_code, 200)
+                sup_json = rep_sup.get_json()
+                self.assertTrue(sup_json["pode_ouvir_gravacao"])
+                self.assertEqual(sup_json["total_registros"], 1)
+                self.assertTrue(sup_json["data"][0]["has_recording"])
+                self.assertEqual(sup_json["data"][0]["recording_url"], "/api/calls_report/1734700099.1/recording")
+
+                with self.client.get("/api/calls_report/1734700099.1/recording", headers=sup_headers) as audio_resp:
+                    self.assertEqual(audio_resp.status_code, 200)
+                    self.assertIn("audio/wav", audio_resp.content_type)
+                    self.assertEqual(audio_resp.data, wav_bytes)
+
+                # Path traversal bloqueado (400 no validador ou 404 no roteador)
+                self.assertEqual(
+                    self.client.get("/api/calls_report/..invalid/recording", headers=sup_headers).status_code,
+                    400,
+                )
+                self.assertIn(
+                    self.client.get("/api/calls_report/..%2Fetc%2Fpasswd/recording", headers=sup_headers).status_code,
+                    (400, 404),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

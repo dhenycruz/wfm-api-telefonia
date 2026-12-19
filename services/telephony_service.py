@@ -484,6 +484,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                         [
                             f"exten => {q.ramal_acesso},1,NoOp(Entrada direta fila {q.asterisk_queue})",
                             " same => n,Answer()",
+                            " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)",
                             f" same => n,Queue({q.asterisk_queue},t,,,300)",
                             " same => n,Hangup()",
                             "",
