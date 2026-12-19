@@ -133,6 +133,7 @@ def _ensure_postgres_compat_columns():
         "ALTER TABLE filas_telefonia ADD COLUMN IF NOT EXISTS servidor VARCHAR(50) NOT NULL DEFAULT 'PABX_PRINCIPAL';",
         "ALTER TABLE telefonia_filas_config ADD COLUMN IF NOT EXISTS ramal_acesso VARCHAR(20);",
         "ALTER TABLE funcionarios ADD COLUMN IF NOT EXISTS ramal VARCHAR(20);",
+        "ALTER TABLE telefonia_ramais ADD COLUMN IF NOT EXISTS allow_internal_calls BOOLEAN NOT NULL DEFAULT FALSE;",
     ]
     for stmt in statements:
         try:
@@ -460,7 +461,7 @@ def _seed_default_telephony():
     db.session.commit()
     try:
         from services.telephony_service import sync_asterisk_custom_configs
-        sync_asterisk_custom_configs(reload_ami=False)
+        sync_asterisk_custom_configs(reload_ami=os.path.exists("/.dockerenv"))
     except Exception:
         pass
     print("[✓] Filas, pausas e ramais WebRTC base inicializados com sucesso.")

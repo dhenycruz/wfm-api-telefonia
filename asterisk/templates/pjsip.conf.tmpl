@@ -23,7 +23,7 @@ ${ASTERISK_NAT_BLOCK}
 [webrtc-endpoint](!)
 type=endpoint
 transport=transport-ws
-context=from-internal
+context=from-internal-restricted
 disallow=all
 allow=ulaw,alaw,g722
 direct_media=no
@@ -52,51 +52,6 @@ qualify_frequency=30
 type=auth
 auth_type=userpass
 
-; =============================================================================
-; RAMAIS WEBRTC INICIAIS (1001 - 1004)
-; =============================================================================
-[1001](webrtc-endpoint)
-auth=1001
-aors=1001
-callerid="Ana Paula Costa" <1001>
-
-[1001](webrtc-auth)
-username=1001
-password=${ASTERISK_SIP_DEFAULT_SECRET}
-
-[1001](webrtc-aor)
-
-[1002](webrtc-endpoint)
-auth=1002
-aors=1002
-callerid="Bruno Henrique Lima" <1002>
-
-[1002](webrtc-auth)
-username=1002
-password=${ASTERISK_SIP_DEFAULT_SECRET}
-
-[1002](webrtc-aor)
-
-[1003](webrtc-endpoint)
-auth=1003
-aors=1003
-callerid="Carla Mendes Souza" <1003>
-
-[1003](webrtc-auth)
-username=1003
-password=${ASTERISK_SIP_DEFAULT_SECRET}
-
-[1003](webrtc-aor)
-
-[1004](webrtc-endpoint)
-auth=1004
-aors=1004
-callerid="Diego Ferreira Alves" <1004>
-
-[1004](webrtc-auth)
-username=1004
-password=${ASTERISK_SIP_DEFAULT_SECRET}
-
-[1004](webrtc-aor)
-
+; Todos os endpoints WebRTC ativos (1001..1999) sao gerados dinamicamente
+; em pjsip_custom.conf a partir do banco de dados com context por permissao.
 #tryinclude pjsip_custom.conf

@@ -30,6 +30,11 @@ auth_bp = Blueprint('auth_bp', __name__)
 CORS(auth_bp)
 
 
+def _is_admin_profile() -> bool:
+    perfil = str(getattr(g, 'perfil', None) or '').strip().lower()
+    return perfil in ('dev', 'admin', 'administrador')
+
+
 @auth_bp.route('/login-externo', methods=['POST'])
 def login_externo_melhorado():
     if not request.is_json:
@@ -345,8 +350,17 @@ def gerenciar_usuarios(user_id=None):
         data = request.get_json(silent=True) or {}
         if not all(data.get(key) for key in ('nome', 'login', 'senha')):
             return jsonify({'erro': 'Nome, login e senha são obrigatórios'}), 400
+        if 'allow_internal_calls' in data and bool(data.get('allow_internal_calls')) and not _is_admin_profile():
+            return jsonify({'erro': 'Somente o administrador pode conceder permissão para ligações internas.'}), 403
         primeiro_login_flag = bool(data.get('primeiro_login', True))
         force_reset_flag = bool(data.get('force_reset', primeiro_login_flag))
+        perfil_val = str(data.get('perfil') or 'operador').strip().lower()
+        raw_ramal = str(data.get('ramal') or '').strip()
+        if data.get('sem_ramal') is True or perfil_val == 'tv':
+            resolved_ramal_input = raw_ramal or None
+        else:
+            resolved_ramal_input = raw_ramal or 'auto'
+        allow_internal_val = bool(data.get('allow_internal_calls', False)) if _is_admin_profile() else False
         usuario = Usuarios(
             nome=data['nome'],
             login=data['login'],
@@ -363,7 +377,7 @@ def gerenciar_usuarios(user_id=None):
             db.session.flush()
             sync_info = sync_collaborator_bindings(
                 usuario=usuario,
-                ramal_number=data.get('ramal'),
+                ramal_number=resolved_ramal_input,
                 queues=data.get('queues'),
                 criar_no_rh=bool(data.get('criar_no_rh', True)),
                 nome_completo=data.get('nome'),
@@ -380,7 +394,8 @@ def gerenciar_usuarios(user_id=None):
                 carga_horaria=data.get('carga_horaria'),
                 editor_name=getattr(getattr(g, 'usuario', None), 'nome', 'Sistema WFM'),
                 editor_id=getattr(g, 'usuario_id', None),
-                reload_ami=bool(data.get('ramal')),
+                reload_ami=bool(resolved_ramal_input),
+                allow_internal_calls=allow_internal_val,
             )
             db.session.commit()
             return jsonify({
@@ -410,6 +425,8 @@ def gerenciar_usuarios(user_id=None):
             return jsonify({'erro': 'Não foi possível remover o usuário'}), 409
 
     data = request.get_json(silent=True) or {}
+    if 'allow_internal_calls' in data and not _is_admin_profile():
+        return jsonify({'erro': 'Somente o administrador pode alterar a permissão de ligações internas.'}), 403
     for field in ('nome', 'login', 'perfil', 'equipe_filtro', 'matricula'):
         if field in data:
             setattr(usuario, field, data[field] or None if field == 'matricula' else data[field])
@@ -421,10 +438,18 @@ def gerenciar_usuarios(user_id=None):
         usuario.primeiro_login = bool(data['primeiro_login'])
     try:
         db.session.flush()
-        if any(k in data for k in ('ramal', 'queues', 'matricula', 'nome', 'perfil', 'supervisor', 'celula', 'cargo', 'canal', 'criar_no_rh')):
-            sync_collaborator_bindings(
+        allow_internal_arg = bool(data['allow_internal_calls']) if 'allow_internal_calls' in data else None
+        ramal_arg = data.get('ramal')
+        if allow_internal_arg is True and not ramal_arg:
+            existing_r = TelefoniaRamais.query.filter_by(usuario_id=usuario.id).first()
+            if not existing_r and usuario.matricula:
+                existing_r = TelefoniaRamais.query.filter_by(matricula=usuario.matricula).first()
+            ramal_arg = existing_r.ramal if existing_r else 'auto'
+
+        if any(k in data for k in ('ramal', 'queues', 'matricula', 'nome', 'perfil', 'supervisor', 'celula', 'cargo', 'canal', 'criar_no_rh', 'allow_internal_calls')):
+            sync_info = sync_collaborator_bindings(
                 usuario=usuario,
-                ramal_number=data.get('ramal'),
+                ramal_number=ramal_arg,
                 queues=data.get('queues'),
                 criar_no_rh=bool(data.get('criar_no_rh', False)),
                 nome_completo=data.get('nome'),
@@ -441,8 +466,14 @@ def gerenciar_usuarios(user_id=None):
                 carga_horaria=data.get('carga_horaria'),
                 editor_name=getattr(getattr(g, 'usuario', None), 'nome', 'Sistema WFM'),
                 editor_id=getattr(g, 'usuario_id', None),
-                reload_ami=bool(data.get('ramal') or data.get('queues')),
+                reload_ami=bool(ramal_arg or data.get('queues') or allow_internal_arg is not None),
+                allow_internal_calls=allow_internal_arg,
             )
+            if allow_internal_arg is not None and sync_info.get('ramal'):
+                emit_telephony_socket(
+                    'station_permission_change',
+                    {'ramal': sync_info['ramal'], 'allow_internal_calls': allow_internal_arg},
+                )
         db.session.commit()
         return jsonify({'mensagem': 'Atualizado com sucesso', 'usuario': enrich_user_dict(usuario)}), 200
     except Exception:

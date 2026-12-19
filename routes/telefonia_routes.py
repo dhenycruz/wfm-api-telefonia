@@ -6,6 +6,7 @@ Substitui o legado XCally e remove nomes fixos MDS/MESP preservando contratos WF
 from __future__ import annotations
 
 import os
+import re
 from flask import Blueprint, g, jsonify, request
 
 from config import Config
@@ -22,6 +23,7 @@ from services.ami_client import AmiError
 from services.auth_middleware import require_profiles
 from services.telephony_service import (
     check_system_health,
+    emit_telephony_socket,
     enrich_user_dict,
     get_live_active_calls,
     get_live_agents_payload,
@@ -44,6 +46,19 @@ telefonia_bp = Blueprint("telefonia_bp", __name__)
 def _is_manager() -> bool:
     perfil = (getattr(g, "perfil", None) or "").strip().lower()
     return perfil in ("dev", "admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
+
+
+def _is_admin() -> bool:
+    perfil = (getattr(g, "perfil", None) or "").strip().lower()
+    return perfil in ("dev", "admin", "administrador")
+
+
+def _is_internal_extension_target(destino: str) -> bool:
+    clean = str(destino or "").strip()
+    if not re.fullmatch(r"\d{3,5}", clean):
+        return False
+    is_queue_ext = TelefoniaFilasConfig.query.filter_by(ramal_acesso=clean, ativo=True).first() is not None
+    return not is_queue_ext
 
 
 def _ami_succeeded(resp: object) -> bool:
@@ -281,6 +296,8 @@ def atualizar_ramal(ramal_id: int):
         return jsonify({"erro": "Ramal não encontrado."}), 404
 
     data = request.get_json(silent=True) or {}
+    if "allow_internal_calls" in data and not _is_admin():
+        return jsonify({"erro": "Somente o administrador pode alterar a permissão de ligações internas."}), 403
     if "display_name" in data:
         ramal_cfg.display_name = data["display_name"]
     if "sip_secret" in data and data["sip_secret"]:
@@ -297,6 +314,8 @@ def atualizar_ramal(ramal_id: int):
             ramal_cfg.queues = str(q_val or "")
     if "webrtc_enabled" in data:
         ramal_cfg.webrtc_enabled = bool(data["webrtc_enabled"])
+    if "allow_internal_calls" in data:
+        ramal_cfg.allow_internal_calls = bool(data["allow_internal_calls"])
     if "ativo" in data:
         ramal_cfg.ativo = bool(data["ativo"])
 
@@ -312,6 +331,30 @@ def atualizar_ramal(ramal_id: int):
     )
     db.session.commit()
     sync_asterisk_custom_configs(reload_ami=True)
+    if "allow_internal_calls" in data:
+        emit_telephony_socket(
+            "station_permission_change",
+            {"ramal": ramal_cfg.ramal, "allow_internal_calls": bool(ramal_cfg.allow_internal_calls)},
+        )
+    return jsonify(ramal_cfg.to_dict(include_secret=False)), 200
+
+
+@telefonia_bp.route("/telefonia/ramais/<int:ramal_id>/ligacao-interna", methods=["PUT", "PATCH"])
+@require_profiles("admin", "administrador")
+def atualizar_permissao_ligacao_interna(ramal_id: int):
+    ramal_cfg = TelefoniaRamais.query.get(ramal_id)
+    if not ramal_cfg:
+        return jsonify({"erro": "Ramal não encontrado."}), 404
+
+    data = request.get_json(silent=True) or {}
+    allowed = bool(data.get("allow_internal_calls", not ramal_cfg.allow_internal_calls))
+    ramal_cfg.allow_internal_calls = allowed
+    db.session.commit()
+    sync_asterisk_custom_configs(reload_ami=True)
+    emit_telephony_socket(
+        "station_permission_change",
+        {"ramal": ramal_cfg.ramal, "allow_internal_calls": allowed},
+    )
     return jsonify(ramal_cfg.to_dict(include_secret=False)), 200
 
 
@@ -331,6 +374,8 @@ def desativar_ramal(ramal_id: int):
 @require_profiles("admin", "administrador", "planejamento_trafego")
 def criar_ou_atualizar_ramal():
     data = request.get_json(silent=True) or {}
+    if "allow_internal_calls" in data and bool(data.get("allow_internal_calls")) and not _is_admin():
+        return jsonify({"erro": "Somente o administrador pode conceder permissão para ligações internas."}), 403
     ramal = str(data.get("ramal") or "").strip()
     if not ramal:
         return jsonify({"erro": "Campo 'ramal' é obrigatório."}), 400
@@ -353,6 +398,8 @@ def criar_ou_atualizar_ramal():
             existing.usuario_id = data["usuario_id"]
         if "queues" in data:
             existing.queues = queues_str
+        if "allow_internal_calls" in data and _is_admin():
+            existing.allow_internal_calls = bool(data["allow_internal_calls"])
         if "ativo" in data:
             existing.ativo = bool(data["ativo"])
         db.session.flush()
@@ -375,6 +422,7 @@ def criar_ou_atualizar_ramal():
         sip_secret=str(data.get("sip_secret") or os.getenv("ASTERISK_SIP_DEFAULT_SECRET", "AvlisSip2026!")),
         display_name=data.get("display_name") or f"Ramal {ramal}",
         webrtc_enabled=bool(data.get("webrtc_enabled", True)),
+        allow_internal_calls=bool(data.get("allow_internal_calls", False)) if _is_admin() else False,
         matricula=data.get("matricula"),
         usuario_id=data.get("usuario_id"),
         queues=queues_str,
@@ -522,6 +570,9 @@ def operador_discar():
     ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_override)
     if not ramal_cfg:
         return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
+
+    if _is_internal_extension_target(destino) and not bool(ramal_cfg.allow_internal_calls):
+        return jsonify({"erro": "Permissão para ligações internas não liberada pelo administrador."}), 403
 
     try:
         with open_ami_client() as ami:

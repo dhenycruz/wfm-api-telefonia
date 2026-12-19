@@ -543,22 +543,32 @@ def criar_funcionario():
         db.session.add(novo_log)
 
         ramal_informado = str(dados.get('ramal') or '').strip()
+        cargo_lower = str(dados.get('cargo') or '').lower()
+        ramal_gerado = None
+        if not ramal_informado and 'tv' not in cargo_lower and 'visualizador' not in cargo_lower:
+            ramal_informado = 'auto'
         if ramal_informado or dados.get('queue'):
+            perfil_cargo = 'operador' if 'operador' in cargo_lower else ('supervisor' if 'supervisor' in cargo_lower else 'staff')
             db.session.flush()
-            sync_collaborator_bindings(
+            sync_res = sync_collaborator_bindings(
                 funcionario=novo_funcionario,
                 ramal_number=ramal_informado or None,
                 queues=dados.get('queue'),
+                perfil=perfil_cargo,
                 criar_no_rh=False,
                 editor_name=nome_editor,
                 editor_id=id_editor,
                 reload_ami=bool(ramal_informado),
             )
+            ramal_gerado = sync_res.get('ramal')
 
         # --- 4. COMMIT (Salva Funcionário e Log juntos) ---
         db.session.commit()
         
-        return jsonify({"mensagem": "Funcionário criado com sucesso!"}), 201
+        return jsonify({
+            "mensagem": "Funcionário criado com sucesso!",
+            "ramal": ramal_gerado,
+        }), 201
 
     except SQLAlchemyError as e:
         db.session.rollback()

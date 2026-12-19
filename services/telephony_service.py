@@ -340,6 +340,7 @@ def get_station_payload(usuario: Any, ramal_override: Optional[str] = None) -> O
         "sip_secret": ramal_cfg.sip_secret,
         "display_name": ramal_cfg.display_name,
         "webrtc_enabled": ramal_cfg.webrtc_enabled,
+        "allow_internal_calls": bool(ramal_cfg.allow_internal_calls),
         "queues": [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()],
         "wss_url": Config.ASTERISK_WSS_URL,
         "sip_domain": Config.ASTERISK_SIP_DOMAIN,
@@ -489,7 +490,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                         ]
                     )
 
-            # 2. Ramais WebRTC customizados (alem de 1001..1004)
+            # 2. Ramais WebRTC ativos (1001..1999) com contexto por permissao do Admin
             pjsip_lines = ["; Gerado automaticamente pela WFM API - nao editar manualmente"]
             custom_ramais = (
                 TelefoniaRamais.query.filter_by(ativo=True)
@@ -497,15 +498,15 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                 .all()
             )
             for r in custom_ramais:
-                if r.ramal in BUILTIN_RAMAIS:
-                    continue
                 display = (r.display_name or f"Operador {r.ramal}").replace('"', "")
+                endpoint_context = "from-internal" if r.allow_internal_calls else "from-internal-restricted"
                 pjsip_lines.extend(
                     [
                         f"[{r.ramal}](webrtc-endpoint)",
                         f"auth={r.ramal}",
                         f"aors={r.ramal}",
                         f'callerid="{display}" <{r.ramal}>',
+                        f"context={endpoint_context}",
                         "",
                         f"[{r.ramal}](webrtc-auth)",
                         f"username={r.sip_username}",
@@ -812,6 +813,8 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
                 "serverNow": server_now_iso,
                 "atividade_atual": live.get("atividade_atual") or ("Disponível" if live.get("online") else "Offline"),
                 "status_registro": live.get("status_registro") or r.status_registro or "offline",
+                "webrtc_enabled": bool(r.webrtc_enabled),
+                "allow_internal_calls": bool(r.allow_internal_calls),
                 "ativo": r.ativo,
             }
         )
@@ -906,6 +909,8 @@ def enrich_user_dict(
     ]
     base["categoria_perfil"] = classify_profile_category(user_obj.perfil)
     base["ramal"] = ramal_val
+    base["ramal_id"] = ramal_obj.id if ramal_obj else None
+    base["allow_internal_calls"] = bool(ramal_obj.allow_internal_calls) if ramal_obj else False
     base["queues"] = queues_val
     base["funcionario_vinculado"] = bool(func_obj)
     base["cargo"] = func_obj.cargo if func_obj else default_cargo_for_profile(user_obj.perfil)
@@ -945,6 +950,7 @@ def sync_collaborator_bindings(
     editor_name: str = "Sistema WFM",
     editor_id: Optional[int] = None,
     reload_ami: bool = True,
+    allow_internal_calls: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Sincroniza de forma bidirecional Usuarios <-> Funcionarios (RH) <-> TelefoniaRamais (Asterisk),
@@ -1091,13 +1097,14 @@ def sync_collaborator_bindings(
                 old_r.matricula = None
 
         ramal_cfg = TelefoniaRamais.query.filter_by(ramal=resolved_ramal).first()
+        default_queue = "atendimento_n1" if resolved_perfil == "operador" else ""
         effective_queues = (
             queues_csv
             if queues_csv is not None
             else (
                 (ramal_cfg.queues if ramal_cfg else None)
                 or (funcionario.queue if funcionario else None)
-                or "atendimento_n1"
+                or default_queue
             )
         )
         if not ramal_cfg:
@@ -1107,6 +1114,7 @@ def sync_collaborator_bindings(
                 sip_secret=os.getenv("ASTERISK_SIP_DEFAULT_SECRET", "AvlisSip2026!"),
                 display_name=resolved_nome or f"Ramal {resolved_ramal}",
                 webrtc_enabled=True,
+                allow_internal_calls=bool(allow_internal_calls) if allow_internal_calls is not None else False,
                 matricula=resolved_mat,
                 usuario_id=usuario.id if usuario else None,
                 queues=effective_queues,
@@ -1124,6 +1132,8 @@ def sync_collaborator_bindings(
                 ramal_cfg.usuario_id = usuario.id
             if queues_csv is not None:
                 ramal_cfg.queues = queues_csv
+            if allow_internal_calls is not None:
+                ramal_cfg.allow_internal_calls = bool(allow_internal_calls)
             ramal_cfg.ativo = True
             asterisk_changed = True
 

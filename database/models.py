@@ -1488,6 +1488,7 @@ class TelefoniaRamais(BaseModel):
     sip_secret = db.Column(db.String(120), nullable=False)
     display_name = db.Column(db.String(120))
     webrtc_enabled = db.Column(db.Boolean, default=True, nullable=False)
+    allow_internal_calls = db.Column(db.Boolean, default=False, nullable=False)
     matricula = db.Column(db.String(20), index=True)
     usuario_id = db.Column(db.Integer, index=True)
     queues = db.Column(db.Text, default='atendimento_n1')
@@ -1505,6 +1506,7 @@ class TelefoniaRamais(BaseModel):
             "sip_username": self.sip_username,
             "display_name": self.display_name,
             "webrtc_enabled": self.webrtc_enabled,
+            "allow_internal_calls": bool(self.allow_internal_calls),
             "matricula": self.matricula,
             "usuario_id": self.usuario_id,
             "queues": [q.strip() for q in (self.queues or '').split(',') if q.strip()],

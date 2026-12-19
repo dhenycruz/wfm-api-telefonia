@@ -43,6 +43,16 @@ exten => 6004,1,NoOp(Entrada direta fila comercial)
 ; URA de teste (7000)
 exten => 7000,1,Goto(ura-principal,s,1)
 
+[from-internal-restricted]
+; Ramal sem permissao do Admin para ligacoes internas:
+; libera apenas teste de eco (*43), entrada direta em filas (_6XXX) e URA (7000)
+exten => *43,1,Goto(from-internal,*43,1)
+exten => _6XXX,1,Goto(from-internal,${EXTEN},1)
+exten => 7000,1,Goto(from-internal,7000,1)
+exten => _1XXX,1,NoOp(Chamada interna bloqueada pelo Admin - ramal ${CALLERID(num)})
+ same => n,Playback(ss-noservice)
+ same => n,Hangup(21)
+
 [ura-principal]
 exten => s,1,NoOp(URA Principal - Entrada ${CALLERID(num)})
  same => n,Answer()

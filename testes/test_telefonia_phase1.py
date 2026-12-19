@@ -937,6 +937,125 @@ class TestTelephonyPhase1(unittest.TestCase):
             self.assertEqual(by_uid["1734600002.1"]["status_calculado"], "Não Atendida")
             self.assertEqual(by_uid["1734600002.1"]["disposition"], "NO ANSWER")
 
+    def test_auto_extension_and_admin_only_internal_call_permission(self):
+        import tempfile
+
+        with app.app_context():
+            resp_adm = self.client.post(
+                "/api/login",
+                json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+            )
+            admin_headers = {"Authorization": f"Bearer {resp_adm.get_json()['token']}"}
+
+            resp_plan = self.client.post(
+                "/api/login",
+                json={"login": "camila.planejamento", "senha": os.getenv("WFM_PLAN_DEFAULT_PASSWORD", "plan123456")},
+            )
+            plan_headers = {"Authorization": f"Bearer {resp_plan.get_json()['token']}"}
+
+            fake_ami = MagicMock()
+            fake_ami.__enter__.return_value = fake_ami
+            fake_ami.__exit__.return_value = None
+            fake_ami.command.return_value = {"Response": "Success"}
+            fake_ami.originate.return_value = {"Response": "Success"}
+
+            with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(
+                os.environ, {"ASTERISK_CUSTOM_DIR": tmp_dir}
+            ), patch("services.telephony_service.open_ami_client", return_value=fake_ami), patch(
+                "routes.telefonia_routes.open_ami_client", return_value=fake_ami
+            ):
+                # 1. Planejamento tenta criar usuario ja liberando ligacao interna -> 403
+                resp_forbid = self.client.post(
+                    "/api/usuarios",
+                    json={
+                        "nome": "Usuario Tentativa",
+                        "login": "tentativa.user",
+                        "senha": "op123456",
+                        "perfil": "supervisor",
+                        "allow_internal_calls": True,
+                    },
+                    headers=plan_headers,
+                )
+                self.assertEqual(resp_forbid.status_code, 403)
+
+                # 2. Planejamento cria usuario SEM informar ramal -> sistema gera ramal automatico e bloqueia ligacoes internas
+                resp_auto = self.client.post(
+                    "/api/usuarios",
+                    json={
+                        "matricula": "SUP003",
+                        "nome": "Lucas Vieira",
+                        "login": "lucas.sup",
+                        "senha": "sup123456",
+                        "perfil": "supervisor",
+                    },
+                    headers=plan_headers,
+                )
+                self.assertEqual(resp_auto.status_code, 201)
+                auto_json = resp_auto.get_json()
+                auto_ramal = auto_json["ramal"]
+                self.assertTrue(auto_ramal)
+                ramal_obj = TelefoniaRamais.query.filter_by(ramal=auto_ramal).first()
+                self.assertIsNotNone(ramal_obj)
+                self.assertFalse(ramal_obj.allow_internal_calls)
+
+                # 3. RH tambem preenche ramal automaticamente quando omitido na criacao
+                resp_rh = self.client.post(
+                    "/api/funcionarios",
+                    json={
+                        "matricula": "OP1009",
+                        "nome_completo": "Beatriz Rocha",
+                        "cargo": "Operador de Atendimento",
+                    },
+                    headers=plan_headers,
+                )
+                self.assertEqual(resp_rh.status_code, 201)
+                rh_ramal = resp_rh.get_json().get("ramal")
+                self.assertTrue(rh_ramal)
+                self.assertNotEqual(rh_ramal, auto_ramal)
+
+                # 4. PJSIP custom gerado com context=from-internal-restricted enquanto bloqueado
+                pjsip_conf = Path(tmp_dir, "pjsip_custom.conf").read_text(encoding="utf-8")
+                self.assertIn(f"[{auto_ramal}](webrtc-endpoint)", pjsip_conf)
+                self.assertIn("context=from-internal-restricted", pjsip_conf)
+
+                # 5. Usuario sem permissao nao consegue discar para ramal interno (1001 -> 403), mas consegue *43
+                resp_lucas = self.client.post("/api/login", json={"login": "lucas.sup", "senha": "sup123456"})
+                lucas_headers = {"Authorization": f"Bearer {resp_lucas.get_json()['token']}"}
+                self.assertEqual(
+                    self.client.post("/api/telefonia/operador/discar", json={"destino": "1001"}, headers=lucas_headers).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.post("/api/telefonia/operador/discar", json={"destino": "*43"}, headers=lucas_headers).status_code,
+                    200,
+                )
+
+                # 6. Planejamento nao pode chamar rota do Admin /ligacao-interna (403)
+                self.assertEqual(
+                    self.client.put(
+                        f"/api/telefonia/ramais/{ramal_obj.id}/ligacao-interna",
+                        json={"allow_internal_calls": True},
+                        headers=plan_headers,
+                    ).status_code,
+                    403,
+                )
+
+                # 7. Admin libera ligacao interna -> PJSIP muda para from-internal e discagem para 1001 passa (200)
+                resp_grant = self.client.put(
+                    f"/api/telefonia/ramais/{ramal_obj.id}/ligacao-interna",
+                    json={"allow_internal_calls": True},
+                    headers=admin_headers,
+                )
+                self.assertEqual(resp_grant.status_code, 200)
+                self.assertTrue(resp_grant.get_json()["allow_internal_calls"])
+
+                pjsip_conf_after = Path(tmp_dir, "pjsip_custom.conf").read_text(encoding="utf-8")
+                self.assertIn("context=from-internal\n", pjsip_conf_after)
+                self.assertEqual(
+                    self.client.post("/api/telefonia/operador/discar", json={"destino": "1001"}, headers=lucas_headers).status_code,
+                    200,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
