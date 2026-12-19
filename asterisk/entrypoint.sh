@@ -41,14 +41,30 @@ else
     export ASTERISK_ICE_CANDIDATES_BLOCK="; [ice_host_candidates] desativado"
 fi
 
-mkdir -p /var/run/asterisk /etc/asterisk/keys /etc/asterisk/custom /etc/asterisk/custom/sounds /var/spool/asterisk/monitor /var/log/asterisk
+mkdir -p /var/run/asterisk /etc/asterisk/keys /etc/asterisk/custom /etc/asterisk/custom/sounds /etc/asterisk/custom/moh /etc/asterisk/custom/.defaults /var/spool/asterisk/monitor /var/log/asterisk
 
-for snd in ura_principal.wav ura_invalida.wav; do
+for snd in ura_principal.wav ura_invalida.wav ura_music_bed.wav; do
     if [ -f "/etc/asterisk/sounds_defaults/${snd}" ] && [ ! -f "/etc/asterisk/custom/sounds/${snd}" ]; then
         cp "/etc/asterisk/sounds_defaults/${snd}" "/etc/asterisk/custom/sounds/${snd}"
         chmod 644 "/etc/asterisk/custom/sounds/${snd}"
     fi
 done
+
+# Música de espera real padrão (copiada para o volume compartilhado /etc/asterisk/custom/moh)
+DEFAULT_MOH_SRC=""
+if [ -f "/usr/share/asterisk/moh/manolo_camp-morning_coffee.wav" ]; then
+    DEFAULT_MOH_SRC="/usr/share/asterisk/moh/manolo_camp-morning_coffee.wav"
+else
+    DEFAULT_MOH_SRC="$(ls /usr/share/asterisk/moh/*.wav 2>/dev/null | head -n 1 || true)"
+fi
+if [ -n "${DEFAULT_MOH_SRC}" ] && [ -f "${DEFAULT_MOH_SRC}" ]; then
+    cp "${DEFAULT_MOH_SRC}" "/etc/asterisk/custom/.defaults/hold_music.wav"
+    chmod 644 "/etc/asterisk/custom/.defaults/hold_music.wav"
+    if [ -z "$(ls -A /etc/asterisk/custom/moh/*.wav 2>/dev/null || true)" ]; then
+        cp "${DEFAULT_MOH_SRC}" "/etc/asterisk/custom/moh/hold_music.wav"
+        chmod 644 "/etc/asterisk/custom/moh/hold_music.wav"
+    fi
+fi
 
 # Gera certificados DTLS autoassinados caso não existam (exigido pelo WebRTC)
 if [ ! -f /etc/asterisk/keys/asterisk.crt ] || [ ! -f /etc/asterisk/keys/asterisk.key ]; then

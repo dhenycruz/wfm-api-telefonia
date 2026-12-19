@@ -1182,11 +1182,11 @@ class TestTelephonyPhase1(unittest.TestCase):
                 403,
             )
 
-            # Admin visualiza os 2 slots padrao vindos de wfm-api/asterisk/sounds
+            # Admin visualiza os 3 slots padrao (principal, invalida, moh)
             list_resp = self.client.get("/api/telefonia/ura", headers=admin_headers)
             self.assertEqual(list_resp.status_code, 200)
             slots = list_resp.get_json()
-            self.assertEqual([item["slot"] for item in slots], ["principal", "invalida"])
+            self.assertEqual([item["slot"] for item in slots], ["principal", "invalida", "moh"])
             principal = slots[0]
             self.assertTrue(principal["exists"])
             self.assertFalse(principal["is_custom"])
@@ -1227,16 +1227,117 @@ class TestTelephonyPhase1(unittest.TestCase):
                 self.assertEqual(custom_stream.status_code, 200)
                 self.assertEqual(custom_stream.data, custom_wav_bytes)
 
-            # Restauracao volta imediatamente para a voz padrao PT-BR
-            rest_resp = self.client.post(
-                "/api/telefonia/ura/audio/principal/restaurar",
-                headers=admin_headers,
-            )
+            # Restauracao volta imediatamente para a voz padrao PT-BR (sem depender de internet em testes)
+            with patch(
+                "services.tts_service.synthesize_speech_wav",
+                side_effect=RuntimeError("offline_test_fallback"),
+            ):
+                rest_resp = self.client.post(
+                    "/api/telefonia/ura/audio/principal/restaurar",
+                    headers=admin_headers,
+                )
             self.assertEqual(rest_resp.status_code, 200)
             restored = rest_resp.get_json()["audio"]
             self.assertFalse(restored["is_custom"])
             self.assertEqual(restored["source"], "default")
             self.assertGreater(restored["duration_seconds"], 1.0)
+
+    def test_ura_dynamic_queues_dialplan_and_tts_sync(self):
+        import io
+        import tempfile
+        import wave
+
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_headers = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        resp_op = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_op.status_code, 200)
+        op_headers = {"Authorization": f"Bearer {resp_op.get_json()['token']}"}
+
+        # Prepara WAV sintetico minimo para mock do TTS neural
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\x00\x00" * 8000)
+        sample_wav = wav_buf.getvalue()
+
+        def fake_tts(text, target_wav, **_kwargs):
+            Path(target_wav).parent.mkdir(parents=True, exist_ok=True)
+            Path(target_wav).write_bytes(sample_wav)
+            return Path(target_wav)
+
+        with tempfile.TemporaryDirectory() as custom_dir, patch.dict(
+            os.environ, {"ASTERISK_CUSTOM_DIR": custom_dir}
+        ), patch("services.tts_service.synthesize_speech_wav", side_effect=fake_tts) as mock_tts:
+            # Adiciona fila omnichannel de WhatsApp (nao deve entrar na URA de voz) e fila de voz Financeiro
+            r_wa = self.client.post(
+                "/api/telefonia/filas",
+                headers=admin_headers,
+                json={"nome_exibicao": "WhatsApp Geral", "codigo": "whatsapp_geral", "canal": "whatsapp"},
+            )
+            self.assertEqual(r_wa.status_code, 201)
+
+            r_fin = self.client.post(
+                "/api/telefonia/filas",
+                headers=admin_headers,
+                json={"nome_exibicao": "Financeiro & Cobrança", "codigo": "financeiro_voz", "canal": "voz"},
+            )
+            self.assertEqual(r_fin.status_code, 201)
+
+            # Desativa uma fila padrao ('retencao') para verificar exclusao dinamica da URA
+            ret_cfg = TelefoniaFilasConfig.query.filter_by(codigo="retencao").first()
+            self.assertIsNotNone(ret_cfg)
+            self.assertEqual(
+                self.client.delete(f"/api/telefonia/filas/{ret_cfg.id}", headers=admin_headers).status_code,
+                200,
+            )
+
+            # Operador consegue ler /api/telefonia/ura/opcoes para exibir botoes durante chamada 7000
+            op_opts_resp = self.client.get("/api/telefonia/ura/opcoes", headers=op_headers)
+            self.assertEqual(op_opts_resp.status_code, 200)
+            op_opts = op_opts_resp.get_json()
+            queue_names = [q["nome_exibicao"] for q in op_opts["queues"]]
+            self.assertIn("Financeiro & Cobrança", queue_names)
+            self.assertNotIn("WhatsApp Geral", queue_names)
+            self.assertNotIn("Retenção & Fidelização", queue_names)
+            self.assertIn("Avlis Tech", op_opts["generated_text"])
+            self.assertIn("Financeiro e Cobrança", op_opts["generated_text"])
+            self.assertNotIn("WhatsApp Geral", op_opts["generated_text"])
+
+            # Verifica extensions_custom.conf gerado com [ura-custom] apontando apenas para as filas de voz ativas
+            ext_conf = Path(custom_dir, "extensions_custom.conf").read_text(encoding="utf-8")
+            self.assertIn("[ura-custom]", ext_conf)
+            self.assertIn("Queue(financeiro_voz,t,,,300)", ext_conf)
+            self.assertNotIn("whatsapp_geral", ext_conf)
+            self.assertNotIn("Queue(retencao,", ext_conf)
+
+            # Operador NAO pode gerar áudio neural (403); Admin gera com sucesso (200)
+            self.assertEqual(
+                self.client.post("/api/telefonia/ura/gerar", headers=op_headers, json={}).status_code,
+                403,
+            )
+            gen_resp = self.client.post(
+                "/api/telefonia/ura/gerar",
+                headers=admin_headers,
+                json={
+                    "intro_text": "Olá, você está no canal oficial da Avlis Tech.",
+                    "voice": "pt-BR-FranciscaNeural",
+                    "include_music": True,
+                },
+            )
+            self.assertEqual(gen_resp.status_code, 200)
+            self.assertTrue(mock_tts.called)
+            spoken_calls = [c.kwargs.get("text") or c.args[0] for c in mock_tts.call_args_list]
+            self.assertTrue(any("Avlis Tech" in txt and "Financeiro e Cobrança" in txt for txt in spoken_calls))
 
 
 if __name__ == "__main__":

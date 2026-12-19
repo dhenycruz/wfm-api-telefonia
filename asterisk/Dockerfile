@@ -7,13 +7,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     asterisk \
     asterisk-modules \
     asterisk-core-sounds-en-gsm \
-    asterisk-moh-opsound-gsm \
+    asterisk-moh-opsound-wav \
     ca-certificates \
     curl \
     gettext-base \
     openssl \
     tzdata \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/lib/asterisk/moh \
+    && ln -s /usr/share/asterisk/moh /var/lib/asterisk/moh
 
 RUN mkdir -p /etc/asterisk/templates /etc/asterisk/keys /etc/asterisk/sounds_defaults /var/spool/asterisk/monitor /var/log/asterisk \
     && chown -R asterisk:asterisk /etc/asterisk /var/spool/asterisk /var/log/asterisk /var/lib/asterisk

@@ -435,6 +435,67 @@ def check_system_health() -> Dict[str, Any]:
 
 BUILTIN_QUEUES = {"atendimento_n1", "suporte_n2", "retencao", "comercial"}
 BUILTIN_RAMAIS = {"1001", "1002", "1003", "1004"}
+TELEPHONY_VOICE_CHANNELS = {"", "voz", "telefonia", "voice", "receptivo", "ativo"}
+
+DEFAULT_URA_INTRO_TEXT = (
+    "Olá! Você está no canal de atendimento da Avlis Tech. "
+    "A Avlis Tech é uma empresa de tecnologia voltada para o desenvolvimento de sistemas, "
+    "com soluções prontas para call center. "
+    "Não oferecemos apenas um PABX, mas um sistema de gestão completa para conduzir toda a sua operação: "
+    "atendimento receptivo, recursos humanos, planejamento e tráfego, coordenação, "
+    "relatórios gerenciais, campanhas, planos de ação e muito mais."
+)
+
+DEFAULT_URA_INVALID_TEXT = (
+    "Opção inválida. Por favor, escolha uma das opções informadas no menu e tente novamente."
+)
+
+
+def _clean_queue_name_for_speech(name: str) -> str:
+    cleaned = " ".join(str(name or "").split())
+    cleaned = cleaned.replace("&", " e ").replace("/", " ou ")
+    return " ".join(cleaned.split())
+
+
+def get_active_ura_queues(limit: int = 9) -> List[Dict[str, Any]]:
+    rows = (
+        TelefoniaFilasConfig.query.filter_by(ativo=True)
+        .order_by(TelefoniaFilasConfig.id.asc())
+        .all()
+    )
+    queues: List[Dict[str, Any]] = []
+    for row in rows:
+        channel = str(row.canal or "voz").strip().lower()
+        if channel not in TELEPHONY_VOICE_CHANNELS:
+            continue
+        queues.append(
+            {
+                "digit": str(len(queues) + 1),
+                "id": row.id,
+                "codigo": row.codigo,
+                "nome_exibicao": row.nome_exibicao,
+                "asterisk_queue": row.asterisk_queue,
+                "ramal_acesso": row.ramal_acesso,
+                "canal": row.canal or "voz",
+            }
+        )
+        if len(queues) >= limit:
+            break
+    return queues
+
+
+def build_ura_menu_text(intro_text: Optional[str], queues: List[Dict[str, Any]]) -> str:
+    base = " ".join(str(intro_text or DEFAULT_URA_INTRO_TEXT).split())
+    if not queues:
+        return f"{base} No momento não há filas disponíveis. Por favor, aguarde na linha."
+    parts: List[str] = []
+    for idx, q in enumerate(queues):
+        spoken_name = _clean_queue_name_for_speech(q.get("nome_exibicao") or q.get("codigo") or "")
+        if idx == 0:
+            parts.append(f"digite {q['digit']} para falar com um consultor em {spoken_name}")
+        else:
+            parts.append(f"digite {q['digit']} para {spoken_name}")
+    return f"{base} Para direcionar o seu atendimento: {'; '.join(parts)}. Ou aguarde na linha que já iremos atender."
 
 
 def get_live_pauses(include_inactive: bool = False) -> List[Dict[str, Any]]:
@@ -474,6 +535,9 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                 .all()
             )
             for q in custom_queues:
+                channel = str(q.canal or "voz").strip().lower()
+                if channel not in TELEPHONY_VOICE_CHANNELS:
+                    continue
                 if q.asterisk_queue not in BUILTIN_QUEUES:
                     queues_lines.extend(
                         [
@@ -495,7 +559,64 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                         ]
                     )
 
-            # 2. Ramais WebRTC ativos (1001..1999) com contexto por permissao do Admin
+            # 2. URA dinâmica automática a partir das filas de telefonia ativas no sistema
+            active_ura_queues = get_active_ura_queues()
+            extens_lines.extend(
+                [
+                    "",
+                    "[ura-custom]",
+                    "exten => s,1,NoOp(URA Dinamica Avlis Tech - Entrada ${CALLERID(num)})",
+                    " same => n,Answer()",
+                    " same => n,Wait(0.5)",
+                    " same => n,Background(/etc/asterisk/custom/sounds/ura_principal)",
+                    " same => n,WaitExten(8)",
+                    "",
+                ]
+            )
+            for q_item in active_ura_queues:
+                digit = q_item["digit"]
+                q_name = q_item["asterisk_queue"]
+                confirm_base = f"/etc/asterisk/custom/sounds/ura_confirm_{digit}"
+                extens_lines.extend(
+                    [
+                        f"exten => {digit},1,NoOp(URA Opcao {digit} -> {q_name})",
+                        f" same => n,Playback(${{IF($[${{STAT(e,{confirm_base}.wav)}} = 1]?{confirm_base}:beep)}})",
+                        " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)",
+                        f" same => n,Queue({q_name},t,,,300)",
+                        " same => n,Hangup()",
+                        "",
+                    ]
+                )
+            if active_ura_queues:
+                first_q = active_ura_queues[0]
+                first_confirm = f"/etc/asterisk/custom/sounds/ura_confirm_{first_q['digit']}"
+                extens_lines.extend(
+                    [
+                        f"exten => t,1,NoOp(URA Timeout -> Primeira fila ativa {first_q['asterisk_queue']})",
+                        f" same => n,Playback(${{IF($[${{STAT(e,{first_confirm}.wav)}} = 1]?{first_confirm}:beep)}})",
+                        " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)",
+                        f" same => n,Queue({first_q['asterisk_queue']},t,,,300)",
+                        " same => n,Hangup()",
+                        "",
+                    ]
+                )
+            else:
+                extens_lines.extend(
+                    [
+                        "exten => t,1,NoOp(URA Timeout - Nenhuma fila de telefonia ativa)",
+                        " same => n,Playback(vm-goodbye)",
+                        " same => n,Hangup()",
+                        "",
+                    ]
+                )
+            extens_lines.extend(
+                [
+                    "exten => i,1,Playback(/etc/asterisk/custom/sounds/ura_invalida)",
+                    " same => n,Goto(s,3)",
+                ]
+            )
+
+            # 3. Ramais WebRTC ativos (1001..1999) com contexto por permissao do Admin
             pjsip_lines = ["; Gerado automaticamente pela WFM API - nao editar manualmente"]
             custom_ramais = (
                 TelefoniaRamais.query.filter_by(ativo=True)
@@ -526,6 +647,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
             (custom_dir / "extensions_custom.conf").write_text("\n".join(extens_lines) + "\n", encoding="utf-8")
             (custom_dir / "pjsip_custom.conf").write_text("\n".join(pjsip_lines) + "\n", encoding="utf-8")
             ensure_default_ura_sounds(custom_dir)
+            _sync_ura_auto_audio_best_effort(custom_dir, active_ura_queues)
             written_files = ["queues_custom.conf", "extensions_custom.conf", "pjsip_custom.conf"]
         except OSError:
             pass
@@ -547,15 +669,22 @@ URA_SOUND_SLOTS: Dict[str, Dict[str, str]] = {
         "slot": "principal",
         "filename": "ura_principal.wav",
         "titulo": "Menu Principal da URA (7000)",
-        "descricao": "Reproduzida ao discar 7000 ou receber chamada externa na entrada.",
-        "texto_padrao": "Olá! Bem-vindo à central de atendimento. Digite 1 para Atendimento N1, 2 para Suporte Técnico, 3 para Retenção, 4 para Comercial, ou aguarde na linha.",
+        "descricao": "Reproduzida ao discar 7000 ou receber chamada externa na entrada (com música suave de fundo opcional).",
+        "texto_padrao": DEFAULT_URA_INTRO_TEXT,
     },
     "invalida": {
         "slot": "invalida",
         "filename": "ura_invalida.wav",
         "titulo": "Mensagem de Opção Inválida",
-        "descricao": "Reproduzida quando o chamador pressiona uma tecla fora do menu.",
-        "texto_padrao": "Opção inválida. Por favor, tente novamente.",
+        "descricao": "Reproduzida quando o chamador pressiona uma tecla fora das filas ativas.",
+        "texto_padrao": DEFAULT_URA_INVALID_TEXT,
+    },
+    "moh": {
+        "slot": "moh",
+        "filename": "hold_music.wav",
+        "titulo": "Música de Espera e Fundo (MOH)",
+        "descricao": "Música instrumental tocada enquanto o chamador aguarda na fila e usada de fundo na URA.",
+        "texto_padrao": "Trilha instrumental padrão para espera em fila e fundo suave da URA.",
     },
 }
 
@@ -564,42 +693,122 @@ def _ura_bundled_sounds_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "asterisk" / "sounds"
 
 
+def _asterisk_custom_base_dir(custom_dir: Optional[Path] = None) -> Path:
+    return custom_dir or Path(os.getenv("ASTERISK_CUSTOM_DIR", "/etc/asterisk/custom").strip() or "/etc/asterisk/custom")
+
+
 def _ura_custom_sounds_dir(custom_dir: Optional[Path] = None) -> Path:
-    base = custom_dir or Path(os.getenv("ASTERISK_CUSTOM_DIR", "/etc/asterisk/custom").strip() or "/etc/asterisk/custom")
-    return base / "sounds"
+    return _asterisk_custom_base_dir(custom_dir) / "sounds"
+
+
+def _ura_custom_moh_dir(custom_dir: Optional[Path] = None) -> Path:
+    return _asterisk_custom_base_dir(custom_dir) / "moh"
+
+
+def _ura_custom_defaults_dir(custom_dir: Optional[Path] = None) -> Path:
+    return _asterisk_custom_base_dir(custom_dir) / ".defaults"
+
+
+def _ura_config_path(custom_dir: Optional[Path] = None) -> Path:
+    return _ura_custom_sounds_dir(custom_dir) / ".ura_config.json"
+
+
+def _load_ura_config(custom_dir: Optional[Path] = None) -> Dict[str, Any]:
+    from services.tts_service import DEFAULT_TTS_VOICE
+
+    cfg: Dict[str, Any] = {
+        "mode": "auto",
+        "invalida_custom": False,
+        "intro_text": DEFAULT_URA_INTRO_TEXT,
+        "voice": DEFAULT_TTS_VOICE,
+        "include_music": True,
+        "music_volume": 0.13,
+        "active_signature": None,
+        "updated_at": None,
+    }
+    path = _ura_config_path(custom_dir)
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+        except Exception:
+            pass
+    return cfg
+
+
+def _save_ura_config(cfg: Dict[str, Any], custom_dir: Optional[Path] = None) -> None:
+    path = _ura_config_path(custom_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _slot_target_path(slot: str, custom_dir: Optional[Path] = None) -> Optional[Path]:
+    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
+    if not meta:
+        return None
+    if meta["slot"] == "moh":
+        return _ura_custom_moh_dir(custom_dir) / meta["filename"]
+    return _ura_custom_sounds_dir(custom_dir) / meta["filename"]
+
+
+def _slot_bundled_default_path(slot: str, custom_dir: Optional[Path] = None) -> Optional[Path]:
+    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
+    if not meta:
+        return None
+    if meta["slot"] == "moh":
+        container_default = _ura_custom_defaults_dir(custom_dir) / "hold_music.wav"
+        if container_default.is_file():
+            return container_default
+        fallback_bed = _ura_bundled_sounds_dir() / "ura_music_bed.wav"
+        return fallback_bed if fallback_bed.is_file() else None
+    candidate = _ura_bundled_sounds_dir() / meta["filename"]
+    return candidate if candidate.is_file() else None
+
+
+def _resolve_background_music_wav(custom_dir: Optional[Path] = None) -> Optional[Path]:
+    moh_file = resolve_ura_sound_file("moh", custom_dir=custom_dir)
+    if moh_file:
+        return moh_file
+    bed = _ura_bundled_sounds_dir() / "ura_music_bed.wav"
+    return bed if bed.is_file() and bed.stat().st_size > 44 else None
 
 
 def ensure_default_ura_sounds(custom_dir: Optional[Path] = None) -> List[str]:
     copied: List[str] = []
     bundled_dir = _ura_bundled_sounds_dir()
     target_dir = _ura_custom_sounds_dir(custom_dir)
-    if not bundled_dir.exists():
-        return copied
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for meta in URA_SOUND_SLOTS.values():
-        fname = meta["filename"]
-        src = bundled_dir / fname
-        dst = target_dir / fname
-        if src.is_file() and not dst.exists():
-            shutil.copyfile(src, dst)
-            try:
-                os.chmod(dst, 0o644)
-            except OSError:
-                pass
-            copied.append(fname)
+    if bundled_dir.exists():
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for slot_key in ("principal", "invalida"):
+            fname = URA_SOUND_SLOTS[slot_key]["filename"]
+            src = bundled_dir / fname
+            dst = target_dir / fname
+            if src.is_file() and not dst.exists():
+                shutil.copyfile(src, dst)
+                try:
+                    os.chmod(dst, 0o644)
+                except OSError:
+                    pass
+                copied.append(fname)
     return copied
 
 
-def resolve_ura_sound_file(slot: str) -> Optional[Path]:
-    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
-    if not meta:
+def resolve_ura_sound_file(slot: str, custom_dir: Optional[Path] = None) -> Optional[Path]:
+    slot_key = str(slot or "").strip().lower()
+    if slot_key not in URA_SOUND_SLOTS:
         return None
-    fname = meta["filename"]
-    custom_file = _ura_custom_sounds_dir() / fname
-    if custom_file.is_file() and custom_file.stat().st_size > 44:
+    custom_file = _slot_target_path(slot_key, custom_dir)
+    if custom_file and custom_file.is_file() and custom_file.stat().st_size > 44:
         return custom_file
-    bundled_file = _ura_bundled_sounds_dir() / fname
-    if bundled_file.is_file() and bundled_file.stat().st_size > 44:
+    if slot_key == "moh":
+        moh_dir = _ura_custom_moh_dir(custom_dir)
+        if moh_dir.is_dir():
+            for wav_candidate in sorted(moh_dir.glob("*.wav")):
+                if wav_candidate.stat().st_size > 44:
+                    return wav_candidate
+    bundled_file = _slot_bundled_default_path(slot_key, custom_dir)
+    if bundled_file and bundled_file.is_file() and bundled_file.stat().st_size > 44:
         return bundled_file
     return None
 
@@ -635,26 +844,33 @@ def _wav_metadata(path: Path) -> Dict[str, Any]:
     }
 
 
-def get_ura_sounds_status() -> List[Dict[str, Any]]:
-    bundled_dir = _ura_bundled_sounds_dir()
-    custom_dir = _ura_custom_sounds_dir()
+def get_ura_sounds_status(custom_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    ura_cfg = _load_ura_config(custom_dir)
+    queues = get_active_ura_queues()
     rows: List[Dict[str, Any]] = []
     for slot_key, meta in URA_SOUND_SLOTS.items():
-        fname = meta["filename"]
-        active_file = resolve_ura_sound_file(slot_key)
-        bundled_file = bundled_dir / fname
-        custom_file = custom_dir / fname
-        is_custom = False
-        if custom_file.is_file() and bundled_file.is_file():
-            try:
-                is_custom = _file_sha256(custom_file) != _file_sha256(bundled_file)
-            except OSError:
+        active_file = resolve_ura_sound_file(slot_key, custom_dir=custom_dir)
+        bundled_file = _slot_bundled_default_path(slot_key, custom_dir=custom_dir)
+        custom_file = _slot_target_path(slot_key, custom_dir=custom_dir)
+
+        if slot_key == "principal":
+            is_custom = ura_cfg.get("mode") == "custom"
+            ref_text = build_ura_menu_text(ura_cfg.get("intro_text"), queues)
+        else:
+            ref_text = meta["texto_padrao"]
+            if custom_file and custom_file.is_file() and bundled_file and bundled_file.is_file():
+                try:
+                    is_custom = _file_sha256(custom_file) != _file_sha256(bundled_file)
+                except OSError:
+                    is_custom = False
+            elif custom_file and custom_file.is_file():
+                is_custom = True
+            else:
                 is_custom = False
-        elif custom_file.is_file():
-            is_custom = True
 
         info: Dict[str, Any] = {
             **meta,
+            "texto_padrao": ref_text,
             "exists": bool(active_file),
             "is_custom": is_custom,
             "source": "custom" if is_custom else "default",
@@ -670,54 +886,249 @@ def get_ura_sounds_status() -> List[Dict[str, Any]]:
     return rows
 
 
-def save_ura_sound(slot: str, raw_bytes: bytes) -> Dict[str, Any]:
-    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
-    if not meta:
-        raise ValueError("Slot de URA inválido. Use 'principal' ou 'invalida'.")
-    if not raw_bytes or len(raw_bytes) <= 44:
-        raise ValueError("Arquivo de áudio vazio ou inválido.")
-    if len(raw_bytes) > 10 * 1024 * 1024:
-        raise ValueError("Arquivo excede o limite de 10 MB.")
+def get_ura_automation_options(custom_dir: Optional[Path] = None) -> Dict[str, Any]:
+    from services.tts_service import ALLOWED_TTS_VOICES, DEFAULT_TTS_VOICE
 
+    cfg = _load_ura_config(custom_dir)
+    queues = get_active_ura_queues()
+    return {
+        "mode": cfg.get("mode") or "auto",
+        "intro_text": cfg.get("intro_text") or DEFAULT_URA_INTRO_TEXT,
+        "generated_text": build_ura_menu_text(cfg.get("intro_text"), queues),
+        "voice": cfg.get("voice") or DEFAULT_TTS_VOICE,
+        "include_music": bool(cfg.get("include_music", True)),
+        "voices": [
+            {"id": k, "label": v} for k, v in ALLOWED_TTS_VOICES.items()
+        ],
+        "queues": queues,
+        "updated_at": cfg.get("updated_at"),
+    }
+
+
+def _compute_ura_signature(
+    intro_text: str,
+    voice: str,
+    include_music: bool,
+    queues: List[Dict[str, Any]],
+    moh_path: Optional[Path],
+) -> str:
+    moh_sig = ""
+    if include_music and moh_path and moh_path.is_file():
+        try:
+            moh_sig = _file_sha256(moh_path)
+        except OSError:
+            moh_sig = ""
+    payload = {
+        "intro": " ".join(str(intro_text or "").split()),
+        "voice": voice,
+        "include_music": bool(include_music),
+        "queues": [(q.get("digit"), q.get("nome_exibicao"), q.get("asterisk_queue")) for q in queues],
+        "moh": moh_sig,
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def generate_ura_auto_audio(
+    intro_text: Optional[str] = None,
+    voice: Optional[str] = None,
+    include_music: Optional[bool] = None,
+    custom_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Gera locução neural PT-BR da URA a partir das filas de telefonia ativas e trilha musical."""
+    from services.tts_service import ALLOWED_TTS_VOICES, DEFAULT_TTS_VOICE, synthesize_speech_wav
+
+    cfg = _load_ura_config(custom_dir)
+    chosen_intro = " ".join(str(intro_text if intro_text is not None else cfg.get("intro_text") or DEFAULT_URA_INTRO_TEXT).split())
+    if not chosen_intro:
+        chosen_intro = DEFAULT_URA_INTRO_TEXT
+    chosen_voice = voice if (voice in ALLOWED_TTS_VOICES) else (cfg.get("voice") if cfg.get("voice") in ALLOWED_TTS_VOICES else DEFAULT_TTS_VOICE)
+    use_music = bool(cfg.get("include_music", True)) if include_music is None else bool(include_music)
+
+    queues = get_active_ura_queues()
+    full_text = build_ura_menu_text(chosen_intro, queues)
+    moh_wav = _resolve_background_music_wav(custom_dir) if use_music else None
+
+    sounds_dir = _ura_custom_sounds_dir(custom_dir)
+    sounds_dir.mkdir(parents=True, exist_ok=True)
+    principal_path = sounds_dir / URA_SOUND_SLOTS["principal"]["filename"]
+    synthesize_speech_wav(
+        text=full_text,
+        target_wav=principal_path,
+        voice=chosen_voice,
+        background_music_wav=moh_wav,
+    )
+
+    invalida_path = sounds_dir / URA_SOUND_SLOTS["invalida"]["filename"]
+    if not cfg.get("invalida_custom") or not invalida_path.exists():
+        synthesize_speech_wav(
+            text=DEFAULT_URA_INVALID_TEXT,
+            target_wav=invalida_path,
+            voice=chosen_voice,
+            background_music_wav=None,
+        )
+
+    # Limpa confirmações antigas e gera confirmação personalizada para cada fila ativa
+    for old_confirm in sounds_dir.glob("ura_confirm_*.wav"):
+        try:
+            old_confirm.unlink()
+        except OSError:
+            pass
+    for q in queues:
+        q_spoken = _clean_queue_name_for_speech(q["nome_exibicao"])
+        confirm_text = f"Você selecionou {q_spoken}. Aguarde na linha."
+        synthesize_speech_wav(
+            text=confirm_text,
+            target_wav=sounds_dir / f"ura_confirm_{q['digit']}.wav",
+            voice=chosen_voice,
+            rate="+2%",
+            background_music_wav=None,
+        )
+
+    sig = _compute_ura_signature(chosen_intro, chosen_voice, use_music, queues, moh_wav)
+    new_cfg = {
+        "mode": "auto",
+        "invalida_custom": bool(cfg.get("invalida_custom", False)),
+        "intro_text": chosen_intro,
+        "voice": chosen_voice,
+        "include_music": use_music,
+        "music_volume": 0.13,
+        "active_signature": sig,
+        "updated_at": _now_sp_aware().isoformat(),
+    }
+    _save_ura_config(new_cfg, custom_dir)
+    return {
+        "options": get_ura_automation_options(custom_dir),
+        "audio": next(item for item in get_ura_sounds_status(custom_dir) if item["slot"] == "principal"),
+    }
+
+
+def _sync_ura_auto_audio_best_effort(custom_dir: Path, queues: List[Dict[str, Any]]) -> None:
     try:
-        with wave.open(io.BytesIO(raw_bytes), "rb") as w:
-            channels = w.getnchannels()
-            sampwidth = w.getsampwidth()
-            framerate = w.getframerate()
-            nframes = w.getnframes()
-    except wave.Error as exc:
-        raise ValueError(f"Formato inválido: envie um WAV PCM válido ({exc}).") from exc
+        from services.tts_service import DEFAULT_TTS_VOICE
 
-    if channels != 1 or sampwidth != 2 or framerate not in (8000, 16000) or nframes <= 0:
-        raise ValueError("O arquivo WAV deve estar em PCM 16-bit Mono (8000 Hz ou 16000 Hz).")
+        cfg = _load_ura_config(custom_dir)
+        if cfg.get("mode") == "custom":
+            return
+        use_music = bool(cfg.get("include_music", True))
+        moh_wav = _resolve_background_music_wav(custom_dir) if use_music else None
+        sig = _compute_ura_signature(
+            cfg.get("intro_text") or DEFAULT_URA_INTRO_TEXT,
+            cfg.get("voice") or DEFAULT_TTS_VOICE,
+            use_music,
+            queues,
+            moh_wav,
+        )
+        principal_path = _ura_custom_sounds_dir(custom_dir) / URA_SOUND_SLOTS["principal"]["filename"]
+        if cfg.get("active_signature") == sig and principal_path.is_file():
+            return
+        generate_ura_auto_audio(
+            intro_text=cfg.get("intro_text"),
+            voice=cfg.get("voice"),
+            include_music=use_music,
+            custom_dir=custom_dir,
+        )
+    except Exception:
+        pass
 
-    target_dir = _ura_custom_sounds_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_path = target_dir / meta["filename"]
-    target_path.write_bytes(raw_bytes)
+
+def save_ura_sound(slot: str, raw_bytes: bytes, source_filename: str = "upload.wav") -> Dict[str, Any]:
+    from services.tts_service import convert_audio_bytes_to_asterisk_wav
+
+    slot_key = str(slot or "").strip().lower()
+    if slot_key not in URA_SOUND_SLOTS:
+        raise ValueError("Slot de URA inválido. Use 'principal', 'invalida' ou 'moh'.")
+
+    wav_bytes = convert_audio_bytes_to_asterisk_wav(raw_bytes, source_filename=source_filename)
+    target_path = _slot_target_path(slot_key)
+    assert target_path is not None
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if slot_key == "moh":
+        for existing in target_path.parent.glob("*.wav"):
+            if existing.name != target_path.name:
+                try:
+                    existing.unlink()
+                except OSError:
+                    pass
+
+    target_path.write_bytes(wav_bytes)
     try:
         os.chmod(target_path, 0o644)
     except OSError:
         pass
-    return next(item for item in get_ura_sounds_status() if item["slot"] == meta["slot"])
+
+    if slot_key == "principal":
+        cfg = _load_ura_config()
+        cfg["mode"] = "custom"
+        cfg["updated_at"] = _now_sp_aware().isoformat()
+        _save_ura_config(cfg)
+    elif slot_key == "invalida":
+        cfg = _load_ura_config()
+        cfg["invalida_custom"] = True
+        cfg["updated_at"] = _now_sp_aware().isoformat()
+        _save_ura_config(cfg)
+    elif slot_key == "moh":
+        try:
+            with open_ami_client() as ami:
+                ami.command("moh reload")
+        except Exception:
+            pass
+        custom_base = _asterisk_custom_base_dir()
+        if custom_base.exists():
+            _sync_ura_auto_audio_best_effort(custom_base, get_active_ura_queues())
+
+    return next(item for item in get_ura_sounds_status() if item["slot"] == slot_key)
 
 
 def restore_ura_sound(slot: str) -> Dict[str, Any]:
-    meta = URA_SOUND_SLOTS.get(str(slot or "").strip().lower())
-    if not meta:
-        raise ValueError("Slot de URA inválido. Use 'principal' ou 'invalida'.")
-    bundled_file = _ura_bundled_sounds_dir() / meta["filename"]
-    if not bundled_file.is_file():
+    slot_key = str(slot or "").strip().lower()
+    if slot_key not in URA_SOUND_SLOTS:
+        raise ValueError("Slot de URA inválido. Use 'principal', 'invalida' ou 'moh'.")
+
+    if slot_key == "principal":
+        cfg = _load_ura_config()
+        cfg["mode"] = "auto"
+        cfg["intro_text"] = DEFAULT_URA_INTRO_TEXT
+        cfg["include_music"] = True
+        cfg["active_signature"] = None
+        _save_ura_config(cfg)
+        try:
+            result = generate_ura_auto_audio(
+                intro_text=DEFAULT_URA_INTRO_TEXT,
+                voice=cfg.get("voice"),
+                include_music=True,
+            )
+            return result["audio"]
+        except Exception:
+            pass
+
+    bundled_file = _slot_bundled_default_path(slot_key)
+    if not bundled_file or not bundled_file.is_file():
         raise FileNotFoundError("Áudio padrão da URA não encontrado no servidor.")
-    target_dir = _ura_custom_sounds_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_path = target_dir / meta["filename"]
+    target_path = _slot_target_path(slot_key)
+    assert target_path is not None
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(bundled_file, target_path)
     try:
         os.chmod(target_path, 0o644)
     except OSError:
         pass
-    return next(item for item in get_ura_sounds_status() if item["slot"] == meta["slot"])
+
+    if slot_key == "moh":
+        try:
+            with open_ami_client() as ami:
+                ami.command("moh reload")
+        except Exception:
+            pass
+        custom_base = _asterisk_custom_base_dir()
+        if custom_base.exists():
+            _sync_ura_auto_audio_best_effort(custom_base, get_active_ura_queues())
+    elif slot_key == "invalida":
+        cfg = _load_ura_config()
+        cfg["invalida_custom"] = False
+        cfg["updated_at"] = _now_sp_aware().isoformat()
+        _save_ura_config(cfg)
+
+    return next(item for item in get_ura_sounds_status() if item["slot"] == slot_key)
 
 
 def emit_telephony_socket(event_name: str, payload: Dict[str, Any]) -> None:

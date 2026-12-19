@@ -97,6 +97,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      asterisk:
+        condition: service_started
     env_file:
       - path: ./.env
         required: false
@@ -147,6 +149,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      asterisk:
+        condition: service_started
       wfm-api:
         condition: service_healthy
       asterisk:

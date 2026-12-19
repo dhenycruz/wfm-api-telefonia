@@ -45,8 +45,8 @@ exten => 6004,1,NoOp(Entrada direta fila comercial)
  same => n,Queue(comercial,t,,,300)
  same => n,Hangup()
 
-; URA de teste (7000)
-exten => 7000,1,Goto(ura-principal,s,1)
+; URA de teste (7000) — usa menu dinâmico gerado pela WFM API quando presente
+exten => 7000,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
 
 [from-internal-restricted]
 ; Ramal sem permissao do Admin para ligacoes internas:
@@ -59,11 +59,11 @@ exten => _1XXX,1,NoOp(Chamada interna bloqueada pelo Admin - ramal ${CALLERID(nu
  same => n,Hangup(21)
 
 [ura-principal]
-exten => s,1,NoOp(URA Principal - Entrada ${CALLERID(num)})
+exten => s,1,NoOp(URA Principal Fallback - Entrada ${CALLERID(num)})
  same => n,Answer()
- same => n,Wait(0.8)
+ same => n,Wait(0.5)
  same => n,Background(/etc/asterisk/custom/sounds/ura_principal)
- same => n,WaitExten(5)
+ same => n,WaitExten(8)
 
 exten => 1,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
  same => n,Queue(atendimento_n1,t,,,300)
@@ -89,7 +89,7 @@ exten => i,1,Playback(/etc/asterisk/custom/sounds/ura_invalida)
  same => n,Goto(s,3)
 
 [from-trunk]
-exten => _X.,1,Goto(ura-principal,s,1)
-exten => s,1,Goto(ura-principal,s,1)
+exten => _X.,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
+exten => s,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
 
 #tryinclude extensions_custom.conf

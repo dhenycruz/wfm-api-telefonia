@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     libpq-dev \
     curl \
+    ffmpeg \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 

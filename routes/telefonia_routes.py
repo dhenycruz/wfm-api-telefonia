@@ -25,6 +25,7 @@ from services.telephony_service import (
     check_system_health,
     emit_telephony_socket,
     enrich_user_dict,
+    generate_ura_auto_audio,
     get_live_active_calls,
     get_live_agents_payload,
     get_live_pauses,
@@ -33,6 +34,7 @@ from services.telephony_service import (
     get_redis_agent_state,
     get_station_payload,
     get_team_extensions_summary,
+    get_ura_automation_options,
     get_ura_sounds_status,
     open_ami_client,
     resolve_ura_sound_file,
@@ -778,6 +780,36 @@ def listar_audios_ura():
     return jsonify(get_ura_sounds_status()), 200
 
 
+@telefonia_bp.route("/telefonia/ura/opcoes", methods=["GET"])
+def listar_opcoes_ura():
+    """Retorna filas de telefonia ativas mapeadas na URA (1..9) e configuração de voz."""
+    return jsonify(get_ura_automation_options()), 200
+
+
+@telefonia_bp.route("/telefonia/ura/gerar", methods=["POST"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def gerar_audio_ura_automatico():
+    data = request.get_json(silent=True) or {}
+    intro_text = data.get("intro_text")
+    voice = data.get("voice")
+    include_music = data.get("include_music")
+    try:
+        generated = generate_ura_auto_audio(
+            intro_text=intro_text,
+            voice=voice,
+            include_music=include_music,
+        )
+        sync_asterisk_custom_configs(reload_ami=True)
+        return jsonify({
+            "mensagem": "Áudio da URA gerado com voz neural PT-BR e filas ativas sincronizadas.",
+            **generated,
+        }), 200
+    except ValueError as exc:
+        return jsonify({"erro": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"erro": str(exc)}), 503
+
+
 @telefonia_bp.route("/telefonia/ura/audio/<string:slot>", methods=["GET"])
 @require_profiles("admin", "administrador", "planejamento_trafego", "supervisor", "coordenacao", "gerencial")
 def baixar_audio_ura(slot: str):
@@ -801,7 +833,11 @@ def enviar_audio_ura(slot: str):
     if not upload:
         return jsonify({"erro": "Envie o arquivo de áudio no campo 'file'."}), 400
     try:
-        updated = save_ura_sound(slot, upload.read())
+        updated = save_ura_sound(
+            slot,
+            upload.read(),
+            source_filename=upload.filename or "upload.wav",
+        )
         return jsonify({"mensagem": "Áudio da URA atualizado com sucesso.", "audio": updated}), 200
     except ValueError as exc:
         return jsonify({"erro": str(exc)}), 400
@@ -812,6 +848,6 @@ def enviar_audio_ura(slot: str):
 def restaurar_audio_ura(slot: str):
     try:
         restored = restore_ura_sound(slot)
-        return jsonify({"mensagem": "Voz padrão da URA restaurada.", "audio": restored}), 200
+        return jsonify({"mensagem": "Áudio padrão restaurado.", "audio": restored}), 200
     except (ValueError, FileNotFoundError) as exc:
         return jsonify({"erro": str(exc)}), 400
