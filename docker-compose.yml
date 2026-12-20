@@ -149,8 +149,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      asterisk:
-        condition: service_started
       wfm-api:
         condition: service_healthy
       asterisk:
