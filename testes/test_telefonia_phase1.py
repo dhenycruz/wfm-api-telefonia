@@ -818,6 +818,21 @@ class TestTelephonyPhase1(unittest.TestCase):
 
             carla_after = json.loads(fake_redis.hget("wfm:telephony:agents", "1003"))
             self.assertFalse(carla_after["online"])
+
+            # 4. Chamada fantasma 'waiting' presa no Redis deve ser limpa quando QueueParams traz Calls=0
+            processor._save_active_call(
+                "1734999999.1",
+                {"uniqueid": "1734999999.1", "queue": "atendimento_n1", "status": "waiting"},
+            )
+            q_before = processor._get_queue_state("atendimento_n1")
+            q_before["waiting"] = 1
+            processor._save_queue_redis("atendimento_n1", q_before)
+
+            processor.process_event({"Event": "QueueParams", "Queue": "atendimento_n1", "Calls": "0"})
+            processor.process_event({"Event": "QueueStatusComplete"})
+            q_after = json.loads(fake_redis.hget("wfm:telephony:queues", "atendimento_n1"))
+            self.assertEqual(q_after["waiting"], 0)
+            self.assertIsNone(fake_redis.hget("wfm:telephony:calls:active", "1734999999.1"))
             self.assertEqual(carla_after["globalStatus"], "offline")
             self.assertIsNone(carla_after.get("pauseType"))
             self.assertIn(("1003", ["atendimento_n1"]), removed_calls)

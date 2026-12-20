@@ -84,6 +84,7 @@ class AmiEventProcessor:
         self.disconnect_stale_cb = disconnect_stale_cb
         # Cache em memória para reconciliação rápida de QueueStatus e fallback quando Redis estiver ausente
         self._queue_members_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._queue_entries_snapshot: Dict[str, set[str]] = {}
         self._queues_state: Dict[str, Dict[str, Any]] = {}
         self._agents_state: Dict[str, Dict[str, Any]] = {}
         self._active_calls: Dict[str, Dict[str, Any]] = {}
@@ -512,6 +513,7 @@ class AmiEventProcessor:
             "AgentComplete": self._on_agent_complete,
             "QueueCallerAbandon": self._on_queue_caller_abandon,
             "QueueParams": self._on_queue_params,
+            "QueueEntry": self._on_queue_entry,
             "QueueMember": self._on_queue_member,
             "QueueStatusComplete": self._on_queue_status_complete,
         }.get(evt_name)
@@ -1320,6 +1322,7 @@ class AmiEventProcessor:
             return
 
         self._queue_members_snapshot[queue_code] = {}
+        self._queue_entries_snapshot[queue_code] = set()
         q_state = self._get_queue_state(queue_code)
         completed = _to_int(event.get("Completed"), q_state.get("answered", 0))
         abandoned = _to_int(event.get("Abandoned"), q_state.get("abandoned", 0))
@@ -1330,6 +1333,13 @@ class AmiEventProcessor:
         q_state["total"] = q_state["answered"] + q_state["abandoned"]
         q_state["atualizado_em"] = now_sp().isoformat()
         self._save_queue_redis(queue_code, q_state)
+
+    def _on_queue_entry(self, event: Dict[str, str]) -> None:
+        queue_code = (event.get("Queue") or "").strip()
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        if not queue_code or not uniqueid:
+            return
+        self._queue_entries_snapshot.setdefault(queue_code, set()).add(uniqueid)
 
     def _on_queue_member(self, event: Dict[str, str]) -> None:
         queue_code = (event.get("Queue") or "").strip()
@@ -1390,6 +1400,18 @@ class AmiEventProcessor:
 
         for queue_code, members in self._queue_members_snapshot.items():
             q_state = self._get_queue_state(queue_code)
+            live_entries = self._queue_entries_snapshot.get(queue_code, set())
+            if live_entries:
+                q_state["waiting"] = max(_to_int(q_state.get("waiting")), len(live_entries))
+            # Remove chamadas presas em Redis (status=waiting) que já não existem no Asterisk
+            stale_waiting_uids = [
+                uid
+                for uid, c in list(self._active_calls.items())
+                if c.get("queue") == queue_code and c.get("status") == "waiting" and uid not in live_entries
+            ]
+            for uid in stale_waiting_uids:
+                self._remove_active_call(uid)
+
             logged_in = len(members)
             paused_count = 0
             talking_count = 0
