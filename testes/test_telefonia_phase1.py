@@ -1404,6 +1404,107 @@ class TestTelephonyPhase1(unittest.TestCase):
             )
         self.assertEqual(resp_fail.status_code, 409)
 
+    def test_operator_auto_rejoin_supervisor_queues_after_relogin(self):
+        resp_sup = self.client.post(
+            "/api/login",
+            json={"login": "supervisor", "senha": os.getenv("WFM_SUP_DEFAULT_PASSWORD", "sup123456")},
+        )
+        self.assertEqual(resp_sup.status_code, 200)
+        sup_headers = {"Authorization": f"Bearer {resp_sup.get_json()['token']}"}
+
+        # Supervisor define filas para Ana (1001) sem conectar imediatamente
+        resp_set = self.client.put(
+            "/api/telefonia/supervisor/operadores/1001/queues",
+            headers=sup_headers,
+            json={"queues": ["atendimento_n1", "suporte_n2"], "aplicar_agora": False},
+        )
+        self.assertEqual(resp_set.status_code, 200)
+
+        # 1. Ana faz login -> sincronizar-filas reconecta automaticamente APENAS nas filas do supervisor
+        resp_ana_1 = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_ana_1.status_code, 200)
+        ana_h1 = {"Authorization": f"Bearer {resp_ana_1.get_json()['token']}"}
+
+        join_ami = MagicMock()
+        join_ami.__enter__.return_value = join_ami
+        join_ami.queue_add.return_value = {"Response": "Success", "Message": "Added interface to queue"}
+        with patch("routes.telefonia_routes.open_ami_client", return_value=join_ami):
+            resp_sync1 = self.client.post(
+                "/api/telefonia/operador/sincronizar-filas",
+                headers=ana_h1,
+                json={"queues": ["retencao"]},
+            )
+        self.assertEqual(resp_sync1.status_code, 200)
+        sync1_body = resp_sync1.get_json()
+        self.assertTrue(sync1_body["synced"])
+        self.assertEqual(sync1_body["queues"], ["atendimento_n1", "suporte_n2"])
+        added_queues = [c.kwargs["queue"] for c in join_ami.queue_add.call_args_list]
+        self.assertEqual(added_queues, ["atendimento_n1", "suporte_n2"])
+
+        # 2. Se supervisor retirar manualmente na sessao atual, auto-sync respeita ate o supervisor liberar ou novo login
+        leave_ami = MagicMock()
+        leave_ami.__enter__.return_value = leave_ami
+        leave_ami.queue_remove.return_value = {"Response": "Success"}
+        with patch("routes.telefonia_routes.open_ami_client", return_value=leave_ami):
+            resp_leave = self.client.post(
+                "/api/telefonia/supervisor/operadores/1001/sair-fila",
+                headers=sup_headers,
+                json={},
+            )
+        self.assertEqual(resp_leave.status_code, 200)
+
+        resp_station_held = self.client.get("/api/telefonia/estacao", headers=ana_h1)
+        self.assertEqual(resp_station_held.status_code, 200)
+        self.assertTrue(resp_station_held.get_json()["held_by_supervisor"])
+
+        blocked_ami = MagicMock()
+        blocked_ami.__enter__.return_value = blocked_ami
+        with patch("routes.telefonia_routes.open_ami_client", return_value=blocked_ami):
+            resp_sync_held = self.client.post(
+                "/api/telefonia/operador/sincronizar-filas",
+                headers=ana_h1,
+                json={},
+            )
+        self.assertEqual(resp_sync_held.status_code, 200)
+        self.assertFalse(resp_sync_held.get_json()["synced"])
+        self.assertTrue(resp_sync_held.get_json()["held_by_supervisor"])
+        blocked_ami.queue_add.assert_not_called()
+
+        # 3. Ana desloga e loga novamente -> vinculo permanece e auto-sync volta a conecta-la nas duas filas
+        out_ami = MagicMock()
+        out_ami.__enter__.return_value = out_ami
+        out_ami.queue_remove.return_value = {"Response": "Success"}
+        with patch("services.telephony_service.open_ami_client", return_value=out_ami):
+            self.assertEqual(self.client.post("/api/logout", headers=ana_h1, json={}).status_code, 200)
+
+        ana_ext = TelefoniaRamais.query.filter_by(ramal="1001").first()
+        self.assertEqual(ana_ext.to_dict()["queues"], ["atendimento_n1", "suporte_n2"])
+
+        resp_ana_2 = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_ana_2.status_code, 200)
+        ana_h2 = {"Authorization": f"Bearer {resp_ana_2.get_json()['token']}"}
+
+        rejoin_ami = MagicMock()
+        rejoin_ami.__enter__.return_value = rejoin_ami
+        rejoin_ami.queue_add.return_value = {"Response": "Success", "Message": "Added interface to queue"}
+        with patch("routes.telefonia_routes.open_ami_client", return_value=rejoin_ami):
+            resp_sync2 = self.client.post(
+                "/api/telefonia/operador/sincronizar-filas",
+                headers=ana_h2,
+                json={},
+            )
+        self.assertEqual(resp_sync2.status_code, 200)
+        self.assertTrue(resp_sync2.get_json()["synced"])
+        self.assertFalse(resp_sync2.get_json()["held_by_supervisor"])
+        self.assertEqual(resp_sync2.get_json()["queues"], ["atendimento_n1", "suporte_n2"])
+        self.assertEqual([c.kwargs["queue"] for c in rejoin_ami.queue_add.call_args_list], ["atendimento_n1", "suporte_n2"])
+
 
 if __name__ == "__main__":
     unittest.main()

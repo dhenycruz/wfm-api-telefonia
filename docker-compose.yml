@@ -76,6 +76,7 @@ services:
     volumes:
       - asterisk_recordings:/var/spool/asterisk/monitor
       - asterisk_custom_config:/etc/asterisk/custom
+      - asterisk_db:/var/lib/asterisk
     healthcheck:
       test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1 || exit 1"]
       interval: 15s
@@ -189,4 +190,5 @@ volumes:
   redis_telefonia_data:
   asterisk_recordings:
   asterisk_custom_config:
+  asterisk_db:
   wfm_telefonia_data:

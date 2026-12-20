@@ -28,6 +28,7 @@ from database.models import (
     FuncionariosLog,
     HistoricoEstadosTimeline,
     HistoricoLogin,
+    SessaoUsuario,
     TelefoniaCurvasIntraday,
     TelefoniaFilasConfig,
     TelefoniaPausasConfig,
@@ -40,7 +41,101 @@ REDIS_KEY_QUEUES = "wfm:telephony:queues"
 REDIS_KEY_AGENTS = "wfm:telephony:agents"
 REDIS_KEY_CALLS_ACTIVE = "wfm:telephony:calls:active"
 REDIS_KEY_HEARTBEAT = "wfm:telephony:ami_heartbeat"
+REDIS_KEY_QUEUE_HOLD = "wfm:telephony:queue_hold"
+_LOCAL_QUEUE_HOLD: Dict[str, List[str]] = {}
 _TZ_SP = ZoneInfo("America/Sao_Paulo")
+
+
+def _resolve_active_session_ids(
+    usuario_id: Optional[int] = None,
+    matricula: Optional[str] = None,
+    ramal: Optional[str] = None,
+) -> List[str]:
+    user_ids: List[int] = []
+    if usuario_id is not None:
+        user_ids.append(int(usuario_id))
+    clean_mat = str(matricula or "").strip()
+    if not user_ids and clean_mat:
+        for row in Usuarios.query.filter_by(matricula=clean_mat).all():
+            user_ids.append(row.id)
+    if not user_ids and ramal:
+        ext = TelefoniaRamais.query.filter_by(ramal=str(ramal).strip()).first()
+        if ext:
+            if ext.usuario_id:
+                user_ids.append(int(ext.usuario_id))
+            elif ext.matricula:
+                for row in Usuarios.query.filter_by(matricula=str(ext.matricula).strip()).all():
+                    user_ids.append(row.id)
+    if not user_ids:
+        return []
+    sessions = SessaoUsuario.query.filter(
+        SessaoUsuario.usuario_id.in_(list(dict.fromkeys(user_ids))),
+        SessaoUsuario.status == "active",
+        SessaoUsuario.encerrada_em.is_(None),
+    ).all()
+    return [str(s.id) for s in sessions if getattr(s, "id", None)]
+
+
+def set_supervisor_queue_hold(
+    ramal: str,
+    usuario_id: Optional[int] = None,
+    matricula: Optional[str] = None,
+) -> List[str]:
+    """Marca retirada manual pelo supervisor apenas para as sessões ativas atuais do operador."""
+    clean_ramal = str(ramal or "").strip()
+    if not clean_ramal:
+        return []
+    session_ids = _resolve_active_session_ids(
+        usuario_id=usuario_id,
+        matricula=matricula,
+        ramal=clean_ramal,
+    )
+    if not session_ids:
+        clear_supervisor_queue_hold(clean_ramal)
+        return []
+    _LOCAL_QUEUE_HOLD[clean_ramal] = list(session_ids)
+    client = get_redis_client()
+    if client is not None:
+        try:
+            client.hset(
+                REDIS_KEY_QUEUE_HOLD,
+                clean_ramal,
+                json.dumps({"session_ids": session_ids}),
+            )
+        except Exception:
+            pass
+    return session_ids
+
+
+def clear_supervisor_queue_hold(ramal: str) -> None:
+    clean_ramal = str(ramal or "").strip()
+    if not clean_ramal:
+        return
+    _LOCAL_QUEUE_HOLD.pop(clean_ramal, None)
+    client = get_redis_client()
+    if client is not None:
+        try:
+            client.hdel(REDIS_KEY_QUEUE_HOLD, clean_ramal)
+        except Exception:
+            pass
+
+
+def is_supervisor_queue_hold_active(ramal: str, session_id: Optional[str]) -> bool:
+    clean_ramal = str(ramal or "").strip()
+    if not clean_ramal or not session_id:
+        return False
+    session_key = str(session_id)
+    client = get_redis_client()
+    if client is not None:
+        try:
+            raw = client.hget(REDIS_KEY_QUEUE_HOLD, clean_ramal)
+            if not raw:
+                return False
+            parsed = json.loads(raw)
+            return session_key in [str(x) for x in (parsed.get("session_ids") or [])]
+        except Exception:
+            pass
+    return session_key in _LOCAL_QUEUE_HOLD.get(clean_ramal, [])
 
 
 def _now_sp_aware() -> datetime:
@@ -323,7 +418,11 @@ def resolve_user_extension(usuario: Any, ramal_override: Optional[str] = None) -
     return None
 
 
-def get_station_payload(usuario: Any, ramal_override: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def get_station_payload(
+    usuario: Any,
+    ramal_override: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     ramal_cfg = resolve_user_extension(usuario, ramal_override=ramal_override)
     if not ramal_cfg:
         return None
@@ -350,6 +449,7 @@ def get_station_payload(usuario: Any, ramal_override: Optional[str] = None) -> O
         "sip_domain": Config.ASTERISK_SIP_DOMAIN,
         "ice_servers": get_ice_servers(),
         "status_registro": (live_state or {}).get("status_registro") or ramal_cfg.status_registro,
+        "held_by_supervisor": is_supervisor_queue_hold_active(ramal_cfg.ramal, session_id),
         "serverNow": _now_sp_aware().isoformat(),
         "live_state": live_state,
     }
@@ -1334,6 +1434,7 @@ def force_disconnect_operator_telephony(
             except (AmiError, OSError):
                 pass
 
+        clear_supervisor_queue_hold(ramal)
         ramal_cfg.status_registro = "offline"
         mat_val = (ramal_cfg.matricula or matricula or "").strip()
 

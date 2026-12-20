@@ -23,6 +23,7 @@ from services.ami_client import AmiError
 from services.auth_middleware import require_profiles
 from services.telephony_service import (
     check_system_health,
+    clear_supervisor_queue_hold,
     emit_telephony_socket,
     enrich_user_dict,
     generate_ura_auto_audio,
@@ -36,11 +37,13 @@ from services.telephony_service import (
     get_team_extensions_summary,
     get_ura_automation_options,
     get_ura_sounds_status,
+    is_supervisor_queue_hold_active,
     open_ami_client,
     resolve_ura_sound_file,
     resolve_user_extension,
     restore_ura_sound,
     save_ura_sound,
+    set_supervisor_queue_hold,
     sync_asterisk_custom_configs,
     sync_collaborator_bindings,
     update_agent_redis_optimistic,
@@ -112,6 +115,8 @@ def _apply_operator_queues_ami(
         q for q in target_queues
         if _ami_queue_add_ok(ami_result.get(f"add:{q}"))
     ]
+    if connected_queues:
+        clear_supervisor_queue_hold(ramal_cfg.ramal)
     update_agent_redis_optimistic(
         ramal_cfg.ramal,
         online=bool(connected_queues),
@@ -518,10 +523,76 @@ def criar_ou_atualizar_ramal():
 def obter_estacao_operador():
     """Retorna credenciais WebRTC/SIP e ICE servers da estação do usuário autenticado."""
     ramal_param = request.args.get("ramal") if _is_manager() else None
-    station = get_station_payload(g.usuario, ramal_override=ramal_param)
+    station = get_station_payload(
+        g.usuario,
+        ramal_override=ramal_param,
+        session_id=getattr(g, "session_id", None),
+    )
     if not station:
         return jsonify({"erro": "Nenhum ramal WebRTC vinculado a este usuário."}), 404
     return jsonify(station), 200
+
+
+@telefonia_bp.route("/telefonia/operador/sincronizar-filas", methods=["POST"])
+def operador_sincronizar_filas_vinculadas():
+    """Reconecta automaticamente o ramal às filas já vinculadas pelo supervisor."""
+    data = request.get_json(silent=True) or {}
+    ramal_override = data.get("ramal") if _is_manager() else None
+    ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_override)
+    if not ramal_cfg:
+        return jsonify({"erro": "Ramal não vinculado ao usuário."}), 404
+    if not ramal_cfg.webrtc_enabled:
+        return jsonify({"synced": False, "reason": "webrtc_disabled", "ramal": ramal_cfg.ramal, "queues": []}), 200
+
+    assigned_queues = [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+    if not assigned_queues:
+        return jsonify({"synced": False, "reason": "no_queues", "ramal": ramal_cfg.ramal, "queues": []}), 200
+
+    session_id = getattr(g, "session_id", None)
+    if is_supervisor_queue_hold_active(ramal_cfg.ramal, session_id):
+        return jsonify(
+            {
+                "synced": False,
+                "held_by_supervisor": True,
+                "reason": "held_by_supervisor",
+                "ramal": ramal_cfg.ramal,
+                "queues": [],
+                "mensagem": "Operador retirado manualmente da fila pelo supervisor nesta sessão.",
+            }
+        ), 200
+
+    live = get_redis_agent_state(ramal_cfg.ramal)
+    live_queues = [str(q).strip() for q in ((live or {}).get("activeQueues") or []) if str(q).strip()]
+    already_synced = bool(live and live.get("online") and set(assigned_queues) == set(live_queues))
+    if already_synced and not bool(data.get("force", False)):
+        return jsonify(
+            {
+                "synced": True,
+                "already_active": True,
+                "held_by_supervisor": False,
+                "ramal": ramal_cfg.ramal,
+                "queues": live_queues,
+                "paused": live.get("globalStatus") == "pause",
+            }
+        ), 200
+
+    try:
+        responses = _apply_operator_queues_ami(ramal_cfg, assigned_queues)
+        return jsonify(
+            {
+                "synced": True,
+                "already_active": False,
+                "held_by_supervisor": False,
+                "ramal": ramal_cfg.ramal,
+                "queues": assigned_queues,
+                "ami": responses,
+                "mensagem": "Operador conectado automaticamente às filas vinculadas.",
+            }
+        ), 200
+    except ValueError as exc:
+        return jsonify({"erro": f"Asterisk recusou entrada automática na fila: {exc}"}), 409
+    except (AmiError, OSError) as exc:
+        return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
 
 
 @telefonia_bp.route("/telefonia/operador/login", methods=["POST"])
@@ -757,6 +828,11 @@ def supervisor_retirar_operador_fila(ramal: str):
     try:
         with open_ami_client() as ami:
             responses = {q: ami.queue_remove(queue=q, interface=interface) for q in queues}
+        set_supervisor_queue_hold(
+            ramal_cfg.ramal,
+            usuario_id=ramal_cfg.usuario_id,
+            matricula=ramal_cfg.matricula,
+        )
         update_agent_redis_optimistic(ramal_cfg.ramal, online=False, global_status="offline", active_queues=[], emit_socket=True)
         return jsonify({"mensagem": "Operador retirado das filas.", "ramal": ramal_cfg.ramal, "ami": responses}), 200
     except (AmiError, OSError) as exc:
