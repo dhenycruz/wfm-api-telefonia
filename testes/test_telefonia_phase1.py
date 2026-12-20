@@ -1505,6 +1505,67 @@ class TestTelephonyPhase1(unittest.TestCase):
         self.assertEqual(resp_sync2.get_json()["queues"], ["atendimento_n1", "suporte_n2"])
         self.assertEqual([c.kwargs["queue"] for c in rejoin_ami.queue_add.call_args_list], ["atendimento_n1", "suporte_n2"])
 
+    def test_inactive_queue_excluded_from_bindings_and_rejected_on_assign(self):
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_h = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        # 1. Diego (1004) comeca com suporte_n2 e retencao no seed
+        resp_ops_before = self.client.get("/api/telefonia/supervisor/operadores", headers=admin_h)
+        self.assertEqual(resp_ops_before.status_code, 200)
+        diego_before = next(o for o in resp_ops_before.get_json() if o["ramal"] == "1004")
+        self.assertIn("retencao", diego_before["queues_vinculadas"])
+
+        # 2. Admin inativa a fila 'retencao' -> ela some imediatamente de supervisor/ramais/estacao/sincronizar
+        ret_cfg = TelefoniaFilasConfig.query.filter_by(codigo="retencao").first()
+        self.assertIsNotNone(ret_cfg)
+        resp_deact = self.client.delete(f"/api/telefonia/filas/{ret_cfg.id}", headers=admin_h)
+        self.assertEqual(resp_deact.status_code, 200)
+
+        resp_ops_after = self.client.get("/api/telefonia/supervisor/operadores", headers=admin_h)
+        diego_after = next(o for o in resp_ops_after.get_json() if o["ramal"] == "1004")
+        self.assertEqual(diego_after["queues_vinculadas"], ["suporte_n2"])
+
+        resp_ramais = self.client.get("/api/telefonia/ramais", headers=admin_h)
+        diego_ramal = next(r for r in resp_ramais.get_json() if r["ramal"] == "1004")
+        self.assertEqual(diego_ramal["queues"], ["suporte_n2"])
+
+        resp_diego = self.client.post(
+            "/api/login",
+            json={"login": "diego.alves", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_diego.status_code, 200)
+        diego_h = {"Authorization": f"Bearer {resp_diego.get_json()['token']}"}
+
+        resp_station = self.client.get("/api/telefonia/estacao", headers=diego_h)
+        self.assertEqual(resp_station.status_code, 200)
+        self.assertEqual(resp_station.get_json()["queues"], ["suporte_n2"])
+
+        # 3. Tentar vincular fila inativa diretamente via supervisor/admin/usuarios/RH retorna 400
+        resp_bind_sup = self.client.put(
+            "/api/telefonia/supervisor/operadores/1004/queues",
+            headers=admin_h,
+            json={"queues": ["suporte_n2", "retencao"]},
+        )
+        self.assertEqual(resp_bind_sup.status_code, 400)
+
+        resp_bind_ext = self.client.put(
+            f"/api/telefonia/ramais/{diego_ramal['id']}",
+            headers=admin_h,
+            json={"queues": ["suporte_n2", "retencao"]},
+        )
+        self.assertEqual(resp_bind_ext.status_code, 400)
+
+        resp_bind_rh = self.client.put(
+            "/api/funcionarios/OP1004",
+            headers=admin_h,
+            json={"queue": "suporte_n2, retencao"},
+        )
+        self.assertEqual(resp_bind_rh.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,13 @@ from database.models import (
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload, subqueryload, selectinload
-from services.telephony_service import parse_time_value, sync_collaborator_bindings
+from services.telephony_service import (
+    filter_active_queue_codes,
+    find_inactive_queue_codes,
+    get_active_queue_codes,
+    parse_time_value,
+    sync_collaborator_bindings,
+)
 
 funcionarios_bp = Blueprint("funcionarios_bp", __name__)
 CORS(funcionarios_bp)
@@ -32,6 +38,14 @@ def _resolve_int_editor_id(dados):
                 except (TypeError, ValueError):
                     continue
     return getattr(g, 'usuario_id', None)
+
+
+def _serialize_funcionario(func_obj, active_codes=None):
+    data = func_obj.to_dict()
+    if data.get('queue'):
+        active_list = filter_active_queue_codes(data.get('queue'), active_codes=active_codes)
+        data['queue'] = ', '.join(active_list) if active_list else None
+    return data
 
 
 def filtrar_dados_model(model_class, dados):
@@ -140,7 +154,8 @@ def get_funcionarios_full():
                 .order_by(Funcionarios.nome_completo)
                 .all()
             )
-            return jsonify([f.to_dict() for f in results]), 200
+            active_codes = get_active_queue_codes()
+            return jsonify([_serialize_funcionario(f, active_codes) for f in results]), 200
 
         from sqlalchemy.orm import selectinload as _sl
         pagination = (
@@ -156,12 +171,13 @@ def get_funcionarios_full():
             .paginate(page=page, per_page=per_page, error_out=False)
         )
 
+        active_codes = get_active_queue_codes()
         return jsonify({
             "total": pagination.total,
             "pages": pagination.pages,
             "current_page": page,
             "per_page": per_page,
-            "data": [f.to_dict() for f in pagination.items]
+            "data": [_serialize_funcionario(f, active_codes) for f in pagination.items]
         }), 200
     except Exception as e:
         return jsonify({"erro": str(e)}), 500
@@ -264,7 +280,8 @@ def listar_funcionarios():
                 .order_by(Funcionarios.nome_completo)
                 .all()
             )
-            return jsonify([c.to_dict() for c in results]), 200
+            active_codes = get_active_queue_codes()
+            return jsonify([_serialize_funcionario(c, active_codes) for c in results]), 200
 
         pagination = (
             query
@@ -278,12 +295,13 @@ def listar_funcionarios():
             .order_by(Funcionarios.nome_completo)
             .paginate(page=page, per_page=per_page, error_out=False)
         )
+        active_codes = get_active_queue_codes()
         return jsonify({
             "total": pagination.total,
             "pages": pagination.pages,
             "current_page": page,
             "per_page": per_page,
-            "data": [c.to_dict() for c in pagination.items]
+            "data": [_serialize_funcionario(c, active_codes) for c in pagination.items]
         }), 200
     except Exception as e:
         return jsonify({"erro": f"Erro ao listar: {str(e)}"}), 500
@@ -445,7 +463,7 @@ def buscar_funcionario(matricula):
         funcionario = Funcionarios.query.filter_by(matricula=matricula).first()
         if not funcionario:
             return jsonify({"erro": "Funcionário não encontrado"}), 404
-        return jsonify(funcionario.to_dict()), 200
+        return jsonify(_serialize_funcionario(funcionario, get_active_queue_codes())), 200
     except Exception as e:
         return jsonify({"erro": str(e)}), 500
 
@@ -509,6 +527,10 @@ def criar_funcionario():
 
     if not matricula:
         return jsonify({"erro": "Matrícula é obrigatória"}), 400
+    if isinstance(dados, dict) and dados.get('queue'):
+        inactive_queues = find_inactive_queue_codes(dados.get('queue'))
+        if inactive_queues:
+            return jsonify({"erro": f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
 
     try:
         # Verifica duplicidade
@@ -641,6 +663,10 @@ def atualizar_funcionario(matricula):
         funcionario = Funcionarios.query.filter_by(matricula=matricula).first()
         if not funcionario:
             return jsonify({"erro": "Funcionário não encontrado"}), 404
+        if isinstance(dados, dict) and 'queue' in dados and dados.get('queue'):
+            inactive_queues = find_inactive_queue_codes(dados.get('queue'))
+            if inactive_queues:
+                return jsonify({"erro": f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
 
         # Passamos 4 argumentos agora: objeto, dados, nome_editor, id_editor
         houve_mudanca = processar_alteracoes(funcionario, dados, nome_editor, id_editor)
@@ -703,6 +729,10 @@ def deletar_funcionario(matricula):
         funcionario = Funcionarios.query.filter_by(matricula=matricula).first()
         if not funcionario:
             return jsonify({"erro": "Funcionário não encontrado"}), 404
+        if isinstance(dados, dict) and 'queue' in dados and dados.get('queue'):
+            inactive_queues = find_inactive_queue_codes(dados.get('queue'))
+            if inactive_queues:
+                return jsonify({"erro": f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
 
         # --- 2. CRIAÇÃO DO LOG (Apenas o Pai) ---
         # Não precisamos criar detalhes, pois o método 'DELECAO' já explica o que houve.

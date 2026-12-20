@@ -138,6 +138,148 @@ def is_supervisor_queue_hold_active(ramal: str, session_id: Optional[str]) -> bo
     return session_key in _LOCAL_QUEUE_HOLD.get(clean_ramal, [])
 
 
+def parse_queue_codes(queues_raw: Any) -> List[str]:
+    if queues_raw is None:
+        return []
+    if isinstance(queues_raw, (list, tuple, set)):
+        items = [str(q).strip() for q in queues_raw if str(q).strip()]
+    else:
+        items = [q.strip() for q in str(queues_raw).split(",") if q.strip()]
+    return list(dict.fromkeys(items))
+
+
+def get_active_queue_codes() -> Optional[set[str]]:
+    """Retorna os códigos/filas Asterisk ativos em TelefoniaFilasConfig (ou None se tabela vazia)."""
+    configs = TelefoniaFilasConfig.query.all()
+    if not configs:
+        return None
+    active: set[str] = set()
+    for cfg in configs:
+        if not cfg.ativo:
+            continue
+        if cfg.codigo:
+            active.add(str(cfg.codigo).strip())
+        if cfg.asterisk_queue:
+            active.add(str(cfg.asterisk_queue).strip())
+    return active
+
+
+def filter_active_queue_codes(
+    queues_raw: Any,
+    active_codes: Optional[set[str]] = None,
+) -> List[str]:
+    parsed = parse_queue_codes(queues_raw)
+    resolved = get_active_queue_codes() if active_codes is None else active_codes
+    if resolved is None:
+        return parsed
+    return [q for q in parsed if q in resolved]
+
+
+def find_inactive_queue_codes(
+    queues_raw: Any,
+    active_codes: Optional[set[str]] = None,
+) -> List[str]:
+    parsed = parse_queue_codes(queues_raw)
+    resolved = get_active_queue_codes() if active_codes is None else active_codes
+    if resolved is None:
+        return []
+    return [q for q in parsed if q not in resolved]
+
+
+def resolve_default_active_queue_csv(preferred: str = "atendimento_n1") -> str:
+    active_codes = get_active_queue_codes()
+    if active_codes is None:
+        return preferred
+    if preferred in active_codes:
+        return preferred
+    first_active = (
+        TelefoniaFilasConfig.query.filter_by(ativo=True)
+        .order_by(TelefoniaFilasConfig.id.asc())
+        .first()
+    )
+    return str(first_active.codigo).strip() if first_active and first_active.codigo else ""
+
+
+def deactivate_queue_cleanup(queue_cfg: TelefoniaFilasConfig) -> Dict[str, Any]:
+    """Remove vínculos persistidos e membros ativos no Asterisk/Redis quando uma fila é inativada."""
+    targets = {
+        str(queue_cfg.codigo or "").strip(),
+        str(queue_cfg.asterisk_queue or "").strip(),
+    } - {""}
+    if not targets:
+        return {"removed_ramais": [], "ami_removed": []}
+
+    updated_ramais: List[str] = []
+    for r in TelefoniaRamais.query.all():
+        current = parse_queue_codes(r.queues)
+        cleaned = [q for q in current if q not in targets]
+        if len(cleaned) != len(current):
+            r.queues = ",".join(cleaned)
+            updated_ramais.append(r.ramal)
+
+    for func in Funcionarios.query.all():
+        if not func.queue:
+            continue
+        current = parse_queue_codes(func.queue)
+        cleaned = [q for q in current if q not in targets]
+        if len(cleaned) != len(current):
+            func.queue = ", ".join(cleaned) if cleaned else None
+
+    ami_removed: List[str] = []
+    client = get_redis_client()
+    live_to_remove: Dict[str, List[str]] = {}
+    if client is not None:
+        try:
+            for ramal, raw in client.hgetall(REDIS_KEY_AGENTS).items():
+                parsed = json.loads(raw)
+                active_q = parse_queue_codes(parsed.get("activeQueues") or [])
+                matched = [q for q in active_q if q in targets]
+                if matched:
+                    live_to_remove[str(ramal)] = [q for q in active_q if q not in targets]
+        except Exception:
+            pass
+
+    if live_to_remove:
+        try:
+            with open_ami_client() as ami:
+                for ramal in live_to_remove:
+                    for t in targets:
+                        ami.queue_remove(queue=t, interface=f"PJSIP/{ramal}")
+                    ami_removed.append(ramal)
+        except (AmiError, OSError):
+            pass
+
+        for ramal, remaining in live_to_remove.items():
+            if remaining:
+                updated = update_agent_redis_optimistic(
+                    ramal,
+                    online=True,
+                    active_queues=remaining,
+                )
+            else:
+                updated = update_agent_redis_optimistic(
+                    ramal,
+                    online=False,
+                    global_status="offline",
+                    active_queues=[],
+                )
+            if updated:
+                emit_telephony_socket("agent_status_change", updated)
+
+    if client is not None:
+        try:
+            for t in targets:
+                client.hdel(REDIS_KEY_QUEUES, t)
+        except Exception:
+            pass
+
+    emit_telephony_socket(
+        "queue_update",
+        {"type": "telephony", "servidor": Config.ASTERISK_SERVER_NAME},
+    )
+    return {"removed_ramais": updated_ramais, "ami_removed": ami_removed}
+
+
 def _now_sp_aware() -> datetime:
     return datetime.now(_TZ_SP).replace(microsecond=0)
 
@@ -296,6 +438,7 @@ def get_live_agents_payload() -> Dict[str, Any]:
             pass
 
     ramais = TelefoniaRamais.query.filter_by(ativo=True).order_by(TelefoniaRamais.ramal).all()
+    active_codes = get_active_queue_codes()
     users_by_id = {u.id: u for u in Usuarios.query.all()}
     funcionarios = {
         str(f.matricula).strip(): f
@@ -314,19 +457,35 @@ def get_live_agents_payload() -> Dict[str, Any]:
         user_obj = users_by_id.get(r.usuario_id) if r.usuario_id else None
         raw_live = redis_agents_by_ramal.get(r.ramal) or (redis_agents_by_mat.get(mat) if mat else None)
         live = sanitize_live_agent_state(raw_live) if raw_live else None
+        filtered_assigned = filter_active_queue_codes(r.queues, active_codes=active_codes)
 
         is_agent_role = (classify_profile_category(user_obj.perfil) == "agents") if user_obj else True
-        has_assigned_queues = bool((r.queues or "").strip())
-        has_live_queues = bool(live and (live.get("activeQueues") or []))
+        has_assigned_queues = bool(filtered_assigned)
+        filtered_live_queues = (
+            filter_active_queue_codes(live.get("activeQueues") or [], active_codes=active_codes)
+            if live
+            else []
+        )
+        has_live_queues = bool(filtered_live_queues)
         if not is_agent_role and not has_assigned_queues and not has_live_queues:
             continue
 
         if live:
-            rows.append(live)
+            live_copy = dict(live)
+            live_copy["activeQueues"] = filtered_live_queues
+            if filtered_live_queues or filtered_assigned:
+                q_str = ", ".join(filtered_live_queues or filtered_assigned)
+                live_copy["queue"] = q_str
+                live_copy["vqs"] = q_str
+            else:
+                live_copy["queue"] = ""
+                live_copy["vqs"] = ""
+            rows.append(live_copy)
             continue
 
         func_obj = funcionarios.get(mat) if mat else None
         fullname = (func_obj.nome_completo if func_obj else None) or r.display_name or f"Ramal {r.ramal}"
+        assigned_csv = ", ".join(filtered_assigned)
         rows.append(
             {
                 "id": func_obj.id if func_obj else r.id,
@@ -340,8 +499,8 @@ def get_live_agents_payload() -> Dict[str, Any]:
                 "equipe": (func_obj.equipe if func_obj else None) or "Operação",
                 "celula": (func_obj.celula if func_obj else None) or "Atendimento",
                 "canal": (func_obj.canal if func_obj else None) or "Voz WebRTC",
-                "queue": r.queues or "",
-                "vqs": r.queues or "",
+                "queue": assigned_csv,
+                "vqs": assigned_csv,
                 "servidor": Config.ASTERISK_SERVER_NAME,
                 "status_cadastral": "ATIVO",
                 "status_registro": r.status_registro or "offline",
@@ -427,6 +586,7 @@ def get_station_payload(
     if not ramal_cfg:
         return None
 
+    active_codes = get_active_queue_codes()
     client = get_redis_client()
     live_state = None
     if client is not None:
@@ -434,6 +594,13 @@ def get_station_payload(
             raw = client.hget(REDIS_KEY_AGENTS, ramal_cfg.ramal)
             if raw:
                 live_state = sanitize_live_agent_state(json.loads(raw))
+                if live_state is not None:
+                    active_live_q = filter_active_queue_codes(
+                        live_state.get("activeQueues") or live_state.get("queues") or [],
+                        active_codes=active_codes,
+                    )
+                    live_state["activeQueues"] = active_live_q
+                    live_state["queues"] = active_live_q
         except Exception:
             pass
 
@@ -444,7 +611,7 @@ def get_station_payload(
         "display_name": ramal_cfg.display_name,
         "webrtc_enabled": ramal_cfg.webrtc_enabled,
         "allow_internal_calls": bool(ramal_cfg.allow_internal_calls),
-        "queues": [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()],
+        "queues": filter_active_queue_codes(ramal_cfg.queues, active_codes=active_codes),
         "wss_url": Config.ASTERISK_WSS_URL,
         "sip_domain": Config.ASTERISK_SIP_DOMAIN,
         "ice_servers": get_ice_servers(),
@@ -1486,6 +1653,7 @@ def force_disconnect_operator_telephony(
 
 def get_team_extensions_summary() -> List[Dict[str, Any]]:
     ramais = TelefoniaRamais.query.order_by(TelefoniaRamais.ramal).all()
+    active_codes = get_active_queue_codes()
     users_by_id = {u.id: u for u in Usuarios.query.all()}
     funcs_by_mat = {
         str(f.matricula).strip(): f
@@ -1510,8 +1678,9 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
         mat = str(r.matricula or (user_obj.matricula if user_obj else "") or "").strip()
         func_obj = funcs_by_mat.get(mat) if mat else None
         live = sanitize_live_agent_state(redis_agents.get(r.ramal) or {})
-        assigned = [q.strip() for q in (r.queues or "").split(",") if q.strip()]
-        active_queues = live.get("activeQueues") if isinstance(live.get("activeQueues"), list) else []
+        assigned = filter_active_queue_codes(r.queues, active_codes=active_codes)
+        raw_active = live.get("activeQueues") if isinstance(live.get("activeQueues"), list) else []
+        active_queues = filter_active_queue_codes(raw_active, active_codes=active_codes)
         global_status = live.get("globalStatus") or ("idle" if live.get("online") else "offline")
         pause_elapsed = (
             _compute_pause_elapsed_seconds(live.get("lastPauseAt"), now_sp)
@@ -1605,6 +1774,7 @@ def enrich_user_dict(
     ramais_by_uid: Optional[Dict[int, TelefoniaRamais]] = None,
     ramais_by_mat: Optional[Dict[str, TelefoniaRamais]] = None,
     funcs_by_mat: Optional[Dict[str, Funcionarios]] = None,
+    active_codes: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     """Combina dados do usuario com ramal SIP vinculado e cadastro no RH."""
     base = user_obj.to_dict()
@@ -1630,11 +1800,8 @@ def enrich_user_dict(
             func_obj = Funcionarios.query.filter_by(matricula=mat).first()
 
     ramal_val = (ramal_obj.ramal if ramal_obj else None) or (func_obj.ramal if func_obj else None)
-    queues_val = [
-        q.strip()
-        for q in ((ramal_obj.queues if ramal_obj else None) or (func_obj.queue if func_obj else None) or "").split(",")
-        if q.strip()
-    ]
+    raw_queues = (ramal_obj.queues if ramal_obj else None) or (func_obj.queue if func_obj else None) or ""
+    queues_val = filter_active_queue_codes(raw_queues, active_codes=active_codes)
     base["categoria_perfil"] = classify_profile_category(user_obj.perfil)
     base["ramal"] = ramal_val
     base["ramal_id"] = ramal_obj.id if ramal_obj else None
@@ -1701,10 +1868,7 @@ def sync_collaborator_bindings(
     resolved_perfil = str(perfil or (usuario.perfil if usuario else None) or "operador").strip().lower()
 
     if queues is not None:
-        if isinstance(queues, list):
-            queues_csv = ",".join(str(q).strip() for q in queues if str(q).strip())
-        else:
-            queues_csv = ",".join(q.strip() for q in str(queues).split(",") if q.strip())
+        queues_csv = ",".join(filter_active_queue_codes(queues))
     else:
         queues_csv = None
 
@@ -1749,7 +1913,7 @@ def sync_collaborator_bindings(
             carga_horaria=carga_horaria or ("06:20" if resolved_perfil == "operador" else "08:48"),
             ramal=resolved_ramal,
             login_xcally=resolved_ramal,
-            queue=queues_csv if queues_csv is not None else ("atendimento_n1" if resolved_perfil == "operador" else None),
+            queue=queues_csv if queues_csv is not None else (resolve_default_active_queue_csv() if resolved_perfil == "operador" else None),
         )
         db.session.add(funcionario)
         db.session.add(
@@ -1825,13 +1989,16 @@ def sync_collaborator_bindings(
                 old_r.matricula = None
 
         ramal_cfg = TelefoniaRamais.query.filter_by(ramal=resolved_ramal).first()
-        default_queue = "atendimento_n1" if resolved_perfil == "operador" else ""
+        default_queue = resolve_default_active_queue_csv() if resolved_perfil == "operador" else ""
+        active_codes = get_active_queue_codes()
+        existing_ramal_csv = ",".join(filter_active_queue_codes(ramal_cfg.queues, active_codes=active_codes)) if ramal_cfg else ""
+        existing_func_csv = ",".join(filter_active_queue_codes(funcionario.queue, active_codes=active_codes)) if funcionario else ""
         effective_queues = (
             queues_csv
             if queues_csv is not None
             else (
-                (ramal_cfg.queues if ramal_cfg else None)
-                or (funcionario.queue if funcionario else None)
+                existing_ramal_csv
+                or existing_func_csv
                 or default_queue
             )
         )

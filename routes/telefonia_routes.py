@@ -24,9 +24,13 @@ from services.auth_middleware import require_profiles
 from services.telephony_service import (
     check_system_health,
     clear_supervisor_queue_hold,
+    deactivate_queue_cleanup,
     emit_telephony_socket,
     enrich_user_dict,
+    filter_active_queue_codes,
+    find_inactive_queue_codes,
     generate_ura_auto_audio,
+    get_active_queue_codes,
     get_live_active_calls,
     get_live_agents_payload,
     get_live_pauses,
@@ -39,6 +43,8 @@ from services.telephony_service import (
     get_ura_sounds_status,
     is_supervisor_queue_hold_active,
     open_ami_client,
+    parse_queue_codes,
+    resolve_default_active_queue_csv,
     resolve_ura_sound_file,
     resolve_user_extension,
     restore_ura_sound,
@@ -223,8 +229,11 @@ def atualizar_fila_telefonia(fila_id: int):
         cfg.timeout = int(data["timeout"])
     if "service_level_seconds" in data and data["service_level_seconds"] is not None:
         cfg.service_level_seconds = int(data["service_level_seconds"])
+    was_active = bool(cfg.ativo)
     if "ativo" in data:
         cfg.ativo = bool(data["ativo"])
+    if was_active and not cfg.ativo:
+        deactivate_queue_cleanup(cfg)
 
     db.session.commit()
     sync_asterisk_custom_configs(reload_ami=True)
@@ -238,6 +247,7 @@ def desativar_fila_telefonia(fila_id: int):
     if not cfg:
         return jsonify({"erro": "Fila não encontrada."}), 404
     cfg.ativo = False
+    deactivate_queue_cleanup(cfg)
     db.session.commit()
     sync_asterisk_custom_configs(reload_ami=True)
     return jsonify({"mensagem": "Fila desativada.", "id": fila_id}), 200
@@ -315,12 +325,13 @@ def remover_pausa_telefonia(pausa_id: int):
 @require_profiles("admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
 def listar_usuarios_telefonia():
     users = Usuarios.query.order_by(Usuarios.nome).all()
+    active_codes = get_active_queue_codes()
     ramais_all = TelefoniaRamais.query.all()
     ramais_by_uid = {r.usuario_id: r for r in ramais_all if r.usuario_id}
     ramais_by_mat = {str(r.matricula).strip(): r for r in ramais_all if r.matricula}
     funcs_by_mat = {str(f.matricula).strip(): f for f in Funcionarios.query.all() if f.matricula}
     return jsonify([
-        enrich_user_dict(u, ramais_by_uid, ramais_by_mat, funcs_by_mat)
+        enrich_user_dict(u, ramais_by_uid, ramais_by_mat, funcs_by_mat, active_codes=active_codes)
         for u in users
     ]), 200
 
@@ -340,10 +351,12 @@ def listar_chamadas_ativas():
 @require_profiles("admin", "administrador", "supervisor", "coordenacao", "gerencial", "planejamento_trafego")
 def listar_ramais():
     ramais = TelefoniaRamais.query.order_by(TelefoniaRamais.ramal).all()
+    active_codes = get_active_queue_codes()
     users_by_id = {u.id: u for u in Usuarios.query.all()}
     result = []
     for r in ramais:
         item = r.to_dict(include_secret=False)
+        item["queues"] = filter_active_queue_codes(item.get("queues"), active_codes=active_codes)
         u = users_by_id.get(r.usuario_id) if r.usuario_id else None
         item["usuario_nome"] = u.nome if u else None
         item["usuario_login"] = u.login if u else None
@@ -370,11 +383,10 @@ def atualizar_ramal(ramal_id: int):
     if "usuario_id" in data:
         ramal_cfg.usuario_id = int(data["usuario_id"]) if data["usuario_id"] not in (None, "") else None
     if "queues" in data:
-        q_val = data.get("queues")
-        if isinstance(q_val, list):
-            ramal_cfg.queues = ",".join(str(q).strip() for q in q_val if str(q).strip())
-        else:
-            ramal_cfg.queues = str(q_val or "")
+        inactive_queues = find_inactive_queue_codes(data.get("queues"))
+        if inactive_queues:
+            return jsonify({"erro": f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
+        ramal_cfg.queues = ",".join(parse_queue_codes(data.get("queues")))
     if "webrtc_enabled" in data:
         ramal_cfg.webrtc_enabled = bool(data["webrtc_enabled"])
     if "allow_internal_calls" in data:
@@ -399,7 +411,7 @@ def atualizar_ramal(ramal_id: int):
     should_apply_live = bool(data.get("aplicar_agora", False)) or bool(live_before and live_before.get("online"))
     payload = ramal_cfg.to_dict(include_secret=False)
     if should_apply_live and ramal_cfg.ativo:
-        clean_queues = [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+        clean_queues = filter_active_queue_codes(ramal_cfg.queues)
         try:
             _apply_operator_queues_ami(ramal_cfg, clean_queues)
             payload["connected_live"] = bool(clean_queues)
@@ -456,11 +468,13 @@ def criar_ou_atualizar_ramal():
         return jsonify({"erro": "Campo 'ramal' é obrigatório."}), 400
 
     existing = TelefoniaRamais.query.filter_by(ramal=ramal).first()
-    queues = data.get("queues")
-    if isinstance(queues, list):
-        queues_str = ",".join(str(q).strip() for q in queues if str(q).strip())
+    if "queues" in data:
+        inactive_queues = find_inactive_queue_codes(data.get("queues"))
+        if inactive_queues:
+            return jsonify({"erro": f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
+        queues_str = ",".join(parse_queue_codes(data.get("queues")))
     else:
-        queues_str = str(queues or "atendimento_n1")
+        queues_str = resolve_default_active_queue_csv()
 
     if existing:
         if "display_name" in data:
@@ -544,7 +558,7 @@ def operador_sincronizar_filas_vinculadas():
     if not ramal_cfg.webrtc_enabled:
         return jsonify({"synced": False, "reason": "webrtc_disabled", "ramal": ramal_cfg.ramal, "queues": []}), 200
 
-    assigned_queues = [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+    assigned_queues = filter_active_queue_codes(ramal_cfg.queues)
     if not assigned_queues:
         return jsonify({"synced": False, "reason": "no_queues", "ramal": ramal_cfg.ramal, "queues": []}), 200
 
@@ -761,8 +775,12 @@ def supervisor_definir_filas_operador(ramal: str):
     if not isinstance(raw_queues, list):
         return jsonify({"erro": "Campo 'queues' deve ser uma lista de códigos de fila."}), 400
 
-    clean_queues = [str(q).strip() for q in raw_queues if str(q).strip()]
-    prev_queues = [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+    inactive_queues = find_inactive_queue_codes(raw_queues)
+    if inactive_queues:
+        return jsonify({"erro": f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
+
+    clean_queues = parse_queue_codes(raw_queues)
+    prev_queues = parse_queue_codes(ramal_cfg.queues)
     ramal_cfg.queues = ",".join(clean_queues)
 
     if ramal_cfg.matricula:
@@ -799,9 +817,15 @@ def supervisor_colocar_operador_fila(ramal: str):
         return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
 
     data = request.get_json(silent=True) or {}
-    queues = data.get("queues") or [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+    if "queues" in data and data.get("queues") is not None:
+        inactive_queues = find_inactive_queue_codes(data.get("queues"))
+        if inactive_queues:
+            return jsonify({"erro": f"Não é permitido conectar operador em filas inativas: {', '.join(inactive_queues)}."}), 400
+        queues = parse_queue_codes(data.get("queues"))
+    else:
+        queues = filter_active_queue_codes(ramal_cfg.queues)
     if not queues:
-        return jsonify({"erro": "Operador não possui nenhuma fila vinculada."}), 400
+        return jsonify({"erro": "Operador não possui nenhuma fila ativa vinculada."}), 400
 
     try:
         responses = _apply_operator_queues_ami(ramal_cfg, queues)

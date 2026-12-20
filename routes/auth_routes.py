@@ -21,7 +21,9 @@ from services.session_service import (
 from services.telephony_service import (
     emit_telephony_socket,
     enrich_user_dict,
+    find_inactive_queue_codes,
     force_disconnect_operator_telephony,
+    get_active_queue_codes,
     sync_collaborator_bindings,
 )
 
@@ -332,6 +334,7 @@ def login_log_usuarios():
 def gerenciar_usuarios(user_id=None):
     if request.method == 'GET':
         ramais_all = TelefoniaRamais.query.all()
+        active_codes = get_active_queue_codes()
         ramais_by_uid = {r.usuario_id: r for r in ramais_all if r.usuario_id}
         ramais_by_mat = {str(r.matricula).strip(): r for r in ramais_all if r.matricula}
         funcs_by_mat = {str(f.matricula).strip(): f for f in Funcionarios.query.all() if f.matricula}
@@ -340,9 +343,9 @@ def gerenciar_usuarios(user_id=None):
             usuario = db.session.get(Usuarios, user_id)
             if not usuario:
                 return jsonify({'erro': 'Usuário não encontrado'}), 404
-            return jsonify(enrich_user_dict(usuario, ramais_by_uid, ramais_by_mat, funcs_by_mat)), 200
+            return jsonify(enrich_user_dict(usuario, ramais_by_uid, ramais_by_mat, funcs_by_mat, active_codes=active_codes)), 200
         return jsonify([
-            enrich_user_dict(usuario, ramais_by_uid, ramais_by_mat, funcs_by_mat)
+            enrich_user_dict(usuario, ramais_by_uid, ramais_by_mat, funcs_by_mat, active_codes=active_codes)
             for usuario in Usuarios.query.order_by(Usuarios.nome).all()
         ]), 200
 
@@ -352,6 +355,10 @@ def gerenciar_usuarios(user_id=None):
             return jsonify({'erro': 'Nome, login e senha são obrigatórios'}), 400
         if 'allow_internal_calls' in data and bool(data.get('allow_internal_calls')) and not _is_admin_profile():
             return jsonify({'erro': 'Somente o administrador pode conceder permissão para ligações internas.'}), 403
+        if 'queues' in data and data.get('queues'):
+            inactive_queues = find_inactive_queue_codes(data.get('queues'))
+            if inactive_queues:
+                return jsonify({'erro': f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
         primeiro_login_flag = bool(data.get('primeiro_login', True))
         force_reset_flag = bool(data.get('force_reset', primeiro_login_flag))
         perfil_val = str(data.get('perfil') or 'operador').strip().lower()
@@ -427,6 +434,10 @@ def gerenciar_usuarios(user_id=None):
     data = request.get_json(silent=True) or {}
     if 'allow_internal_calls' in data and not _is_admin_profile():
         return jsonify({'erro': 'Somente o administrador pode alterar a permissão de ligações internas.'}), 403
+    if 'queues' in data and data.get('queues'):
+        inactive_queues = find_inactive_queue_codes(data.get('queues'))
+        if inactive_queues:
+            return jsonify({'erro': f"Não é permitido vincular filas inativas: {', '.join(inactive_queues)}."}), 400
     for field in ('nome', 'login', 'perfil', 'equipe_filtro', 'matricula'):
         if field in data:
             setattr(usuario, field, data[field] or None if field == 'matricula' else data[field])
