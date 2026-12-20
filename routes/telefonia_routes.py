@@ -71,6 +71,58 @@ def _ami_succeeded(resp: object) -> bool:
     return isinstance(resp, dict) and str(resp.get("Response") or "").strip().lower() == "success"
 
 
+def _ami_queue_add_ok(resp: object) -> bool:
+    if _ami_succeeded(resp):
+        return True
+    msg = str(resp.get("Message") or "").lower() if isinstance(resp, dict) else ""
+    return "already there" in msg or "already in queue" in msg
+
+
+def _apply_operator_queues_ami(
+    ramal_cfg: TelefoniaRamais,
+    target_queues: list[str],
+    prev_queues: list[str] | None = None,
+) -> dict[str, object]:
+    """Adiciona (e opcionalmente remove) o ramal nas filas do Asterisk e valida resposta da AMI."""
+    interface = f"PJSIP/{ramal_cfg.ramal}"
+    member_name = ramal_cfg.display_name or ramal_cfg.ramal
+    live = get_redis_agent_state(ramal_cfg.ramal)
+    was_paused = bool(live and live.get("online") and live.get("globalStatus") == "pause")
+    prev_pause_type = (live.get("pauseType") if live else None) if was_paused else None
+
+    ami_result: dict[str, object] = {}
+    failed_messages: list[str] = []
+    with open_ami_client() as ami:
+        for q in prev_queues or []:
+            if q not in target_queues:
+                ami_result[f"remove:{q}"] = ami.queue_remove(queue=q, interface=interface)
+        for q in target_queues:
+            resp = ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=was_paused)
+            ami_result[f"add:{q}"] = resp
+            if not _ami_queue_add_ok(resp):
+                err_txt = str((resp or {}).get("Message") or "erro ao adicionar na fila") if isinstance(resp, dict) else "erro AMI"
+                failed_messages.append(f"{q}: {err_txt}")
+            elif was_paused and prev_pause_type:
+                ami.queue_pause(interface=interface, paused=True, reason=prev_pause_type, queue=q)
+
+    if failed_messages and len(failed_messages) == len(target_queues):
+        raise ValueError("; ".join(failed_messages))
+
+    connected_queues = [
+        q for q in target_queues
+        if _ami_queue_add_ok(ami_result.get(f"add:{q}"))
+    ]
+    update_agent_redis_optimistic(
+        ramal_cfg.ramal,
+        online=bool(connected_queues),
+        global_status="pause" if (connected_queues and was_paused) else ("idle" if connected_queues else "offline"),
+        pause_type=prev_pause_type if (connected_queues and was_paused) else None,
+        active_queues=connected_queues,
+        emit_socket=True,
+    )
+    return ami_result
+
+
 @telefonia_bp.route("/health", methods=["GET"])
 @telefonia_bp.route("/telefonia/health", methods=["GET"])
 def telefonia_health():
@@ -337,12 +389,24 @@ def atualizar_ramal(ramal_id: int):
     )
     db.session.commit()
     sync_asterisk_custom_configs(reload_ami=True)
+
+    live_before = get_redis_agent_state(ramal_cfg.ramal)
+    should_apply_live = bool(data.get("aplicar_agora", False)) or bool(live_before and live_before.get("online"))
+    payload = ramal_cfg.to_dict(include_secret=False)
+    if should_apply_live and ramal_cfg.ativo:
+        clean_queues = [q.strip() for q in (ramal_cfg.queues or "").split(",") if q.strip()]
+        try:
+            _apply_operator_queues_ami(ramal_cfg, clean_queues)
+            payload["connected_live"] = bool(clean_queues)
+        except (AmiError, OSError, ValueError) as exc:
+            payload["ami_warning"] = str(exc)
+
     if "allow_internal_calls" in data:
         emit_telephony_socket(
             "station_permission_change",
             {"ramal": ramal_cfg.ramal, "allow_internal_calls": bool(ramal_cfg.allow_internal_calls)},
         )
-    return jsonify(ramal_cfg.to_dict(include_secret=False)), 200
+    return jsonify(payload), 200
 
 
 @telefonia_bp.route("/telefonia/ramais/<int:ramal_id>/ligacao-interna", methods=["PUT", "PATCH"])
@@ -639,28 +703,10 @@ def supervisor_definir_filas_operador(ramal: str):
     aplicar_agora = bool(data.get("aplicar_agora", False))
     ami_result: Dict[str, Any] = {}
     if aplicar_agora:
-        interface = f"PJSIP/{ramal_cfg.ramal}"
-        member_name = ramal_cfg.display_name or ramal_cfg.ramal
-        live = get_redis_agent_state(ramal_cfg.ramal)
-        was_paused = bool(live and live.get("online") and live.get("globalStatus") == "pause")
-        prev_pause_type = (live.get("pauseType") if live else None) if was_paused else None
         try:
-            with open_ami_client() as ami:
-                for q in prev_queues:
-                    if q not in clean_queues:
-                        ami_result[f"remove:{q}"] = ami.queue_remove(queue=q, interface=interface)
-                for q in clean_queues:
-                    ami_result[f"add:{q}"] = ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=was_paused)
-                    if was_paused and prev_pause_type:
-                        ami.queue_pause(interface=interface, paused=True, reason=prev_pause_type, queue=q)
-            update_agent_redis_optimistic(
-                ramal_cfg.ramal,
-                online=bool(clean_queues),
-                global_status="pause" if (clean_queues and was_paused) else ("idle" if clean_queues else "offline"),
-                pause_type=prev_pause_type if (clean_queues and was_paused) else None,
-                active_queues=clean_queues,
-                emit_socket=True,
-            )
+            ami_result = _apply_operator_queues_ami(ramal_cfg, clean_queues, prev_queues=prev_queues)
+        except ValueError as exc:
+            return jsonify({"erro": f"Filas salvas no banco, mas o Asterisk recusou a entrada na fila: {exc}"}), 409
         except (AmiError, OSError) as exc:
             return jsonify({"erro": f"Filas salvas no banco, mas houve erro ao aplicar no Asterisk: {exc}"}), 503
 
@@ -686,16 +732,11 @@ def supervisor_colocar_operador_fila(ramal: str):
     if not queues:
         return jsonify({"erro": "Operador não possui nenhuma fila vinculada."}), 400
 
-    interface = f"PJSIP/{ramal_cfg.ramal}"
-    member_name = ramal_cfg.display_name or ramal_cfg.ramal
     try:
-        with open_ami_client() as ami:
-            responses = {
-                q: ami.queue_add(queue=q, interface=interface, member_name=member_name, paused=False)
-                for q in queues
-            }
-        update_agent_redis_optimistic(ramal_cfg.ramal, online=True, global_status="idle", active_queues=queues, emit_socket=True)
+        responses = _apply_operator_queues_ami(ramal_cfg, queues)
         return jsonify({"mensagem": "Operador colocado nas filas.", "ramal": ramal_cfg.ramal, "queues": queues, "ami": responses}), 200
+    except ValueError as exc:
+        return jsonify({"erro": f"Asterisk recusou entrada na fila: {exc}"}), 409
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
 

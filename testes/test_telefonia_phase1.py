@@ -1364,6 +1364,46 @@ class TestTelephonyPhase1(unittest.TestCase):
             spoken_calls = [c.kwargs.get("text") or c.args[0] for c in mock_tts.call_args_list]
             self.assertTrue(any("Avlis Tech" in txt and "Financeiro e Cobrança" in txt for txt in spoken_calls))
 
+    def test_ramal_apply_now_and_queue_add_validation(self):
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_headers = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        ana_ext = TelefoniaRamais.query.filter_by(ramal="1001").first()
+        self.assertIsNotNone(ana_ext)
+
+        # 1. Atualizar ramal no Admin com aplicar_agora=True conecta nas filas quando AMI responde Success / Already there
+        fake_ami = MagicMock()
+        fake_ami.__enter__.return_value = fake_ami
+        fake_ami.queue_add.side_effect = [
+            {"Response": "Error", "Message": "Unable to add interface: Already there"},
+            {"Response": "Success", "Message": "Added interface to queue"},
+        ]
+        with patch("routes.telefonia_routes.open_ami_client", return_value=fake_ami):
+            resp_put = self.client.put(
+                f"/api/telefonia/ramais/{ana_ext.id}",
+                headers=admin_headers,
+                json={"queues": ["atendimento_n1", "suporte_n2"], "aplicar_agora": True},
+            )
+        self.assertEqual(resp_put.status_code, 200)
+        self.assertTrue(resp_put.get_json().get("connected_live"))
+        self.assertEqual(fake_ami.queue_add.call_count, 2)
+
+        # 2. Supervisor entrar-fila falha com 409 quando Asterisk AMI recusa (ex: fila inexistente), nao finge 200
+        fail_ami = MagicMock()
+        fail_ami.__enter__.return_value = fail_ami
+        fail_ami.queue_add.return_value = {"Response": "Error", "Message": "No such queue"}
+        with patch("routes.telefonia_routes.open_ami_client", return_value=fail_ami):
+            resp_fail = self.client.post(
+                "/api/telefonia/supervisor/operadores/1001/entrar-fila",
+                headers=admin_headers,
+                json={},
+            )
+        self.assertEqual(resp_fail.status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()
