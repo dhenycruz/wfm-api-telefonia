@@ -43,10 +43,46 @@ fi
 
 mkdir -p /var/run/asterisk /etc/asterisk/keys /etc/asterisk/custom /etc/asterisk/custom/sounds /etc/asterisk/custom/moh /etc/asterisk/custom/.defaults /var/spool/asterisk/monitor /var/log/asterisk
 
+URA_CFG_FILE="/etc/asterisk/custom/sounds/.ura_config.json"
+URA_PRINCIPAL_CUSTOM="false"
+URA_INVALIDA_CUSTOM="false"
+if [ -f "${URA_CFG_FILE}" ]; then
+    if grep -Eq '"mode"[[:space:]]*:[[:space:]]*"custom"' "${URA_CFG_FILE}"; then
+        URA_PRINCIPAL_CUSTOM="true"
+    fi
+    if grep -Eq '"invalida_custom"[[:space:]]*:[[:space:]]*true' "${URA_CFG_FILE}"; then
+        URA_INVALIDA_CUSTOM="true"
+    fi
+fi
+
 for snd in ura_principal.wav ura_invalida.wav ura_music_bed.wav; do
-    if [ -f "/etc/asterisk/sounds_defaults/${snd}" ] && [ ! -f "/etc/asterisk/custom/sounds/${snd}" ]; then
-        cp "/etc/asterisk/sounds_defaults/${snd}" "/etc/asterisk/custom/sounds/${snd}"
-        chmod 644 "/etc/asterisk/custom/sounds/${snd}"
+    SRC="/etc/asterisk/sounds_defaults/${snd}"
+    DST="/etc/asterisk/custom/sounds/${snd}"
+    SHA_MARK="/etc/asterisk/custom/.defaults/${snd}.sha256"
+    if [ -f "${SRC}" ]; then
+        SRC_SHA="$(sha256sum "${SRC}")"
+        SRC_SHA="${SRC_SHA%% *}"
+        PREV_SHA=""
+        if [ -f "${SHA_MARK}" ]; then
+            PREV_SHA="$(cat "${SHA_MARK}" 2>/dev/null || true)"
+        fi
+
+        IS_CUSTOM="false"
+        if [ "${snd}" = "ura_principal.wav" ] && [ "${URA_PRINCIPAL_CUSTOM}" = "true" ]; then
+            IS_CUSTOM="true"
+        elif [ "${snd}" = "ura_invalida.wav" ] && [ "${URA_INVALIDA_CUSTOM}" = "true" ]; then
+            IS_CUSTOM="true"
+        fi
+
+        if [ ! -f "${DST}" ] || { [ "${IS_CUSTOM}" != "true" ] && [ "${SRC_SHA}" != "${PREV_SHA}" ]; }; then
+            echo "[entrypoint] Atualizando áudio padrão da URA no volume: ${snd}"
+            cp "${SRC}" "${DST}"
+            chmod 644 "${DST}"
+            printf "%s" "${SRC_SHA}" > "${SHA_MARK}"
+            chmod 644 "${SHA_MARK}"
+        elif [ ! -f "${SHA_MARK}" ]; then
+            printf "%s" "${SRC_SHA}" > "${SHA_MARK}"
+        fi
     fi
 done
 

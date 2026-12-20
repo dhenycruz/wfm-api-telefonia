@@ -832,8 +832,8 @@ def _wav_metadata(path: Path) -> Dict[str, Any]:
             frames = w.getnframes()
             if sample_rate > 0:
                 duration_sec = round(frames / float(sample_rate), 2)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[URA-TTS] Não foi possível gerar áudio automático (mantendo arquivo atual): {exc}", flush=True)
     stat = path.stat()
     return {
         "size_bytes": stat.st_size,
@@ -959,30 +959,62 @@ def generate_ura_auto_audio(
     )
 
     invalida_path = sounds_dir / URA_SOUND_SLOTS["invalida"]["filename"]
-    if not cfg.get("invalida_custom") or not invalida_path.exists():
-        synthesize_speech_wav(
-            text=DEFAULT_URA_INVALID_TEXT,
-            target_wav=invalida_path,
-            voice=chosen_voice,
-            background_music_wav=None,
-        )
-
-    # Limpa confirmações antigas e gera confirmação personalizada para cada fila ativa
-    for old_confirm in sounds_dir.glob("ura_confirm_*.wav"):
+    if not invalida_path.exists():
         try:
-            old_confirm.unlink()
-        except OSError:
-            pass
+            synthesize_speech_wav(
+                text=DEFAULT_URA_INVALID_TEXT,
+                target_wav=invalida_path,
+                voice=chosen_voice,
+                background_music_wav=None,
+            )
+        except Exception as exc:
+            print(f"[URA-TTS] Aviso ao gerar audio invalida: {exc}", flush=True)
+
+    # Cacheia confirmações por tecla+fila+voz para evitar requisições redundantes ao Edge TTS
+    confirm_cache_path = sounds_dir / ".ura_confirm_cache.json"
+    confirm_cache: Dict[str, str] = {}
+    if confirm_cache_path.is_file():
+        try:
+            loaded_cc = json.loads(confirm_cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_cc, dict):
+                confirm_cache = {str(k): str(v) for k, v in loaded_cc.items()}
+        except Exception:
+            confirm_cache = {}
+
+    active_digits = {str(q["digit"]) for q in queues}
+    for old_confirm in sounds_dir.glob("ura_confirm_*.wav"):
+        suffix = old_confirm.stem.replace("ura_confirm_", "")
+        if suffix not in active_digits:
+            try:
+                old_confirm.unlink()
+            except OSError:
+                pass
+            confirm_cache.pop(suffix, None)
+
     for q in queues:
+        digit = str(q["digit"])
         q_spoken = _clean_queue_name_for_speech(q["nome_exibicao"])
         confirm_text = f"Você selecionou {q_spoken}. Aguarde na linha."
-        synthesize_speech_wav(
-            text=confirm_text,
-            target_wav=sounds_dir / f"ura_confirm_{q['digit']}.wav",
-            voice=chosen_voice,
-            rate="+2%",
-            background_music_wav=None,
-        )
+        confirm_sig = hashlib.sha256(f"{chosen_voice}|{confirm_text}".encode("utf-8")).hexdigest()
+        confirm_file = sounds_dir / f"ura_confirm_{digit}.wav"
+        if confirm_file.is_file() and confirm_cache.get(digit) == confirm_sig:
+            continue
+        try:
+            synthesize_speech_wav(
+                text=confirm_text,
+                target_wav=confirm_file,
+                voice=chosen_voice,
+                rate="+2%",
+                background_music_wav=None,
+            )
+            confirm_cache[digit] = confirm_sig
+        except Exception as exc:
+            print(f"[URA-TTS] Aviso ao gerar confirmacao opcao {digit}: {exc}", flush=True)
+
+    try:
+        confirm_cache_path.write_text(json.dumps(confirm_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
     sig = _compute_ura_signature(chosen_intro, chosen_voice, use_music, queues, moh_wav)
     new_cfg = {
@@ -1027,8 +1059,8 @@ def _sync_ura_auto_audio_best_effort(custom_dir: Path, queues: List[Dict[str, An
             include_music=use_music,
             custom_dir=custom_dir,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[URA-TTS] Não foi possível gerar áudio automático (mantendo arquivo atual): {exc}", flush=True)
 
 
 def save_ura_sound(slot: str, raw_bytes: bytes, source_filename: str = "upload.wav") -> Dict[str, Any]:
@@ -1136,8 +1168,8 @@ def emit_telephony_socket(event_name: str, payload: Dict[str, Any]) -> None:
     try:
         from app import socketio
         socketio.emit(event_name, payload)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[URA-TTS] Não foi possível gerar áudio automático (mantendo arquivo atual): {exc}", flush=True)
 
 
 def sanitize_live_agent_state(live: Optional[Dict[str, Any]]) -> Dict[str, Any]:

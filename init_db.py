@@ -463,8 +463,8 @@ def _seed_default_telephony():
     try:
         from services.telephony_service import sync_asterisk_custom_configs
         sync_asterisk_custom_configs(reload_ami=os.path.exists("/.dockerenv"))
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[!] Aviso ao sincronizar configuracoes do Asterisk na inicializacao: {exc}", flush=True)
     print("[✓] Filas, pausas e ramais WebRTC base inicializados com sucesso.")
 
 
