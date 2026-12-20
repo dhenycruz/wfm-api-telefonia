@@ -200,6 +200,20 @@ def resolve_default_active_queue_csv(preferred: str = "atendimento_n1") -> str:
     return str(first_active.codigo).strip() if first_active and first_active.codigo else ""
 
 
+def is_ramal_webrtc_registered(ramal_cfg: Optional[TelefoniaRamais]) -> bool:
+    if not ramal_cfg or not ramal_cfg.ativo:
+        return False
+    if str(getattr(ramal_cfg, "status_registro", "") or "").strip().lower() == "registered":
+        return True
+    live = get_redis_agent_state(str(ramal_cfg.ramal or "").strip())
+    if live:
+        if str(live.get("status_registro") or "").strip().lower() == "registered":
+            return True
+        if bool(live.get("online")):
+            return True
+    return False
+
+
 def deactivate_queue_cleanup(queue_cfg: TelefoniaFilasConfig) -> Dict[str, Any]:
     """Remove vínculos persistidos e membros ativos no Asterisk/Redis quando uma fila é inativada."""
     targets = {

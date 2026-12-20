@@ -41,6 +41,7 @@ from services.telephony_service import (
     get_team_extensions_summary,
     get_ura_automation_options,
     get_ura_sounds_status,
+    is_ramal_webrtc_registered,
     is_supervisor_queue_hold_active,
     open_ami_client,
     parse_queue_codes,
@@ -91,6 +92,7 @@ def _apply_operator_queues_ami(
     ramal_cfg: TelefoniaRamais,
     target_queues: list[str],
     prev_queues: list[str] | None = None,
+    status_registro: str | None = None,
 ) -> dict[str, object]:
     """Adiciona (e opcionalmente remove) o ramal nas filas do Asterisk e valida resposta da AMI."""
     interface = f"PJSIP/{ramal_cfg.ramal}"
@@ -129,6 +131,7 @@ def _apply_operator_queues_ami(
         global_status="pause" if (connected_queues and was_paused) else ("idle" if connected_queues else "offline"),
         pause_type=prev_pause_type if (connected_queues and was_paused) else None,
         active_queues=connected_queues,
+        status_registro=status_registro,
         emit_socket=True,
     )
     return ami_result
@@ -408,8 +411,13 @@ def atualizar_ramal(ramal_id: int):
     sync_asterisk_custom_configs(reload_ami=True)
 
     live_before = get_redis_agent_state(ramal_cfg.ramal)
-    should_apply_live = bool(data.get("aplicar_agora", False)) or bool(live_before and live_before.get("online"))
+    is_registered = is_ramal_webrtc_registered(ramal_cfg)
+    should_apply_live = (
+        (bool(data.get("aplicar_agora", False)) and is_registered)
+        or bool(live_before and live_before.get("online"))
+    )
     payload = ramal_cfg.to_dict(include_secret=False)
+    payload["queues"] = filter_active_queue_codes(ramal_cfg.queues)
     if should_apply_live and ramal_cfg.ativo:
         clean_queues = filter_active_queue_codes(ramal_cfg.queues)
         try:
@@ -417,6 +425,9 @@ def atualizar_ramal(ramal_id: int):
             payload["connected_live"] = bool(clean_queues)
         except (AmiError, OSError, ValueError) as exc:
             payload["ami_warning"] = str(exc)
+    elif bool(data.get("aplicar_agora", False)) and not is_registered:
+        payload["connected_live"] = False
+        payload["pending_webrtc"] = bool(payload["queues"])
 
     if "allow_internal_calls" in data:
         emit_telephony_socket(
@@ -575,10 +586,16 @@ def operador_sincronizar_filas_vinculadas():
             }
         ), 200
 
+    if ramal_cfg.status_registro != "registered":
+        ramal_cfg.status_registro = "registered"
+        db.session.commit()
+
     live = get_redis_agent_state(ramal_cfg.ramal)
     live_queues = [str(q).strip() for q in ((live or {}).get("activeQueues") or []) if str(q).strip()]
     already_synced = bool(live and live.get("online") and set(assigned_queues) == set(live_queues))
     if already_synced and not bool(data.get("force", False)):
+        if str(live.get("status_registro") or "").strip().lower() != "registered":
+            update_agent_redis_optimistic(ramal_cfg.ramal, status_registro="registered", emit_socket=True)
         return jsonify(
             {
                 "synced": True,
@@ -591,7 +608,7 @@ def operador_sincronizar_filas_vinculadas():
         ), 200
 
     try:
-        responses = _apply_operator_queues_ami(ramal_cfg, assigned_queues)
+        responses = _apply_operator_queues_ami(ramal_cfg, assigned_queues, status_registro="registered")
         return jsonify(
             {
                 "synced": True,
@@ -790,10 +807,18 @@ def supervisor_definir_filas_operador(ramal: str):
     db.session.commit()
 
     aplicar_agora = bool(data.get("aplicar_agora", False))
+    live_before = get_redis_agent_state(ramal_cfg.ramal)
+    is_registered = is_ramal_webrtc_registered(ramal_cfg)
+    should_apply_live = (
+        (aplicar_agora and is_registered)
+        or bool(live_before and live_before.get("online"))
+    )
     ami_result: Dict[str, Any] = {}
-    if aplicar_agora:
+    connected_live = False
+    if should_apply_live:
         try:
             ami_result = _apply_operator_queues_ami(ramal_cfg, clean_queues, prev_queues=prev_queues)
+            connected_live = bool(clean_queues)
         except ValueError as exc:
             return jsonify({"erro": f"Filas salvas no banco, mas o Asterisk recusou a entrada na fila: {exc}"}), 409
         except (AmiError, OSError) as exc:
@@ -801,9 +826,14 @@ def supervisor_definir_filas_operador(ramal: str):
 
     return jsonify(
         {
-            "mensagem": "Filas do operador atualizadas.",
+            "mensagem": (
+                "Filas do operador atualizadas e conectadas."
+                if connected_live
+                else "Filas vinculadas. O operador entrará automaticamente assim que conectar o WebRTC."
+            ),
             "ramal": ramal_cfg.ramal,
             "queues": clean_queues,
+            "connected_live": connected_live,
             "ami": ami_result,
         }
     ), 200
@@ -815,6 +845,13 @@ def supervisor_colocar_operador_fila(ramal: str):
     ramal_cfg = TelefoniaRamais.query.filter_by(ramal=str(ramal).strip(), ativo=True).first()
     if not ramal_cfg:
         return jsonify({"erro": f"Ramal '{ramal}' não encontrado."}), 404
+
+    if not is_ramal_webrtc_registered(ramal_cfg):
+        return jsonify(
+            {
+                "erro": f"Operador {ramal_cfg.ramal} está desconectado no WebRTC. Aguarde ele abrir a estação para entrar na fila."
+            }
+        ), 409
 
     data = request.get_json(silent=True) or {}
     if "queues" in data and data.get("queues") is not None:

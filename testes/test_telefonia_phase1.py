@@ -420,7 +420,11 @@ class TestTelephonyPhase1(unittest.TestCase):
             self.assertIn("[vip_atendimento](queue-base)", queues_conf)
             self.assertIn("exten => 6005,1,", ext_conf)
 
-            # Supervisor: vincula fila, coloca e remove operador da fila
+            # Supervisor: vincula fila, coloca (apos WebRTC registrar) e remove operador da fila
+            ana_ramal = TelefoniaRamais.query.filter_by(ramal="1001").first()
+            ana_ramal.status_registro = "registered"
+            db.session.commit()
+
             resp_team = self.client.get("/api/telefonia/supervisor/operadores", headers=sup_headers)
             self.assertEqual(resp_team.status_code, 200)
             self.assertGreaterEqual(len(resp_team.get_json()), 2)
@@ -1374,6 +1378,31 @@ class TestTelephonyPhase1(unittest.TestCase):
 
         ana_ext = TelefoniaRamais.query.filter_by(ramal="1001").first()
         self.assertIsNotNone(ana_ext)
+
+        # 0. Enquanto operadora esta desconectada no WebRTC, entrar-fila e bloqueado (409) e salvar com aplicar_agora fica pendente
+        resp_offline_enter = self.client.post(
+            "/api/telefonia/supervisor/operadores/1001/entrar-fila",
+            headers=admin_headers,
+            json={},
+        )
+        self.assertEqual(resp_offline_enter.status_code, 409)
+
+        offline_ami = MagicMock()
+        offline_ami.__enter__.return_value = offline_ami
+        with patch("routes.telefonia_routes.open_ami_client", return_value=offline_ami):
+            resp_put_offline = self.client.put(
+                f"/api/telefonia/ramais/{ana_ext.id}",
+                headers=admin_headers,
+                json={"queues": ["atendimento_n1", "suporte_n2"], "aplicar_agora": True},
+            )
+        self.assertEqual(resp_put_offline.status_code, 200)
+        self.assertFalse(resp_put_offline.get_json().get("connected_live"))
+        self.assertTrue(resp_put_offline.get_json().get("pending_webrtc"))
+        offline_ami.queue_add.assert_not_called()
+
+        # Simula operadora conectada no WebRTC
+        ana_ext.status_registro = "registered"
+        db.session.commit()
 
         # 1. Atualizar ramal no Admin com aplicar_agora=True conecta nas filas quando AMI responde Success / Already there
         fake_ami = MagicMock()
