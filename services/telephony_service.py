@@ -622,8 +622,13 @@ def get_station_payload(
         except Exception:
             pass
 
+    resolved_matricula = (
+        getattr(ramal_cfg, "matricula", None) or getattr(usuario, "matricula", None) or ""
+    ).strip() or None
+
     return {
         "ramal": ramal_cfg.ramal,
+        "matricula": resolved_matricula,
         "sip_username": ramal_cfg.sip_username,
         "sip_secret": ramal_cfg.sip_secret,
         "display_name": ramal_cfg.display_name,

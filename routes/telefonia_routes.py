@@ -694,6 +694,16 @@ def operador_pausar():
     if not ramal_cfg:
         return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
 
+    expected_matricula = (
+        getattr(ramal_cfg, "matricula", None) or getattr(g.usuario, "matricula", None) or ""
+    ).strip()
+    if expected_matricula and not (_is_manager() and ramal_override):
+        typed_matricula = str(data.get("matricula") or "").strip()
+        if not typed_matricula:
+            return jsonify({"erro": "Informe sua matrícula para confirmar a pausa."}), 400
+        if typed_matricula.casefold() != expected_matricula.casefold():
+            return jsonify({"erro": "Matrícula incorreta. Verifique sua matrícula para acionar a pausa."}), 403
+
     live = get_redis_agent_state(ramal_cfg.ramal)
     if live is not None and (not live.get("online") or not (live.get("activeQueues") or [])):
         return jsonify({"erro": "Operador fora das filas (deslogado). Aguarde o supervisor colocá-lo na fila."}), 409

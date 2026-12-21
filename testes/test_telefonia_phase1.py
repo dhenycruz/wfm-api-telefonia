@@ -342,8 +342,29 @@ class TestTelephonyPhase1(unittest.TestCase):
             # Operador NAO pode entrar/sair da fila sozinho
             self.assertEqual(self.client.post("/api/telefonia/operador/login", json={}, headers=headers).status_code, 403)
             self.assertEqual(self.client.post("/api/telefonia/operador/logout", json={}, headers=headers).status_code, 403)
-            # Operador pode pausar, retornar e discar
-            self.assertEqual(self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Lanche"}, headers=headers).status_code, 200)
+            # Pausa exige confirmação da matrícula do operador para evitar acionamento acidental
+            self.assertEqual(
+                self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Lanche"}, headers=headers).status_code,
+                400,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/telefonia/operador/pausa",
+                    json={"motivo": "Lanche", "matricula": "OP9999"},
+                    headers=headers,
+                ).status_code,
+                403,
+            )
+            fake_ami.queue_pause.assert_not_called()
+            # Operador pode pausar com matrícula correta (case-insensitive), retornar e discar
+            self.assertEqual(
+                self.client.post(
+                    "/api/telefonia/operador/pausa",
+                    json={"motivo": "Lanche", "matricula": "op1001"},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
             self.assertEqual(self.client.post("/api/telefonia/operador/despausar", json={}, headers=headers).status_code, 200)
             self.assertEqual(self.client.post("/api/telefonia/operador/discar", json={"destino": "*43"}, headers=headers).status_code, 200)
 
@@ -693,7 +714,11 @@ class TestTelephonyPhase1(unittest.TestCase):
         )
         with patch("services.telephony_service.get_redis_client", return_value=self.fake_redis):
             with patch("routes.telefonia_routes.open_ami_client") as mock_ami:
-                r1 = self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Banheiro"}, headers=op_headers)
+                r1 = self.client.post(
+                    "/api/telefonia/operador/pausa",
+                    json={"motivo": "Banheiro", "matricula": "OP1003"},
+                    headers=op_headers,
+                )
                 r2 = self.client.post(
                     "/api/telefonia/supervisor/operadores/1003/pausa",
                     json={"motivo": "Banheiro"},
@@ -716,7 +741,11 @@ class TestTelephonyPhase1(unittest.TestCase):
         fake_ami.queue_pause.return_value = {"Response": "Error", "Message": "Interface not found"}
         with patch("services.telephony_service.get_redis_client", return_value=cold_redis):
             with patch("routes.telefonia_routes.open_ami_client", return_value=fake_ami):
-                r3 = self.client.post("/api/telefonia/operador/pausa", json={"motivo": "Banheiro"}, headers=op_headers)
+                r3 = self.client.post(
+                    "/api/telefonia/operador/pausa",
+                    json={"motivo": "Banheiro", "matricula": "OP1003"},
+                    headers=op_headers,
+                )
                 self.assertEqual(r3.status_code, 409)
         self.assertIsNone(cold_redis.hget(ts.REDIS_KEY_AGENTS, "1003"))
 
