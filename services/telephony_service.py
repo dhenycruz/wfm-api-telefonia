@@ -29,6 +29,7 @@ from database.models import (
     HistoricoEstadosTimeline,
     HistoricoLogin,
     SessaoUsuario,
+    TelefoniaConfig,
     TelefoniaCurvasIntraday,
     TelefoniaFilasConfig,
     TelefoniaPausasConfig,
@@ -44,6 +45,9 @@ REDIS_KEY_HEARTBEAT = "wfm:telephony:ami_heartbeat"
 REDIS_KEY_QUEUE_HOLD = "wfm:telephony:queue_hold"
 _LOCAL_QUEUE_HOLD: Dict[str, List[str]] = {}
 _TZ_SP = ZoneInfo("America/Sao_Paulo")
+TRANSFER_MODES = {"desativado", "cega", "assistida", "ambos"}
+TRANSFER_TARGETS = {"filas", "ramais", "ambos"}
+CONSULT_DIAL_PREFIX = "*9"
 
 
 def _resolve_active_session_ids(
@@ -631,9 +635,72 @@ def get_station_payload(
         "ice_servers": get_ice_servers(),
         "status_registro": (live_state or {}).get("status_registro") or ramal_cfg.status_registro,
         "held_by_supervisor": is_supervisor_queue_hold_active(ramal_cfg.ramal, session_id),
+        "transfer_config": get_telephony_transfer_config(),
         "serverNow": _now_sp_aware().isoformat(),
         "live_state": live_state,
     }
+
+
+def get_telephony_transfer_config() -> Dict[str, Any]:
+    """Lê a política global de transferência configurada pelo Administrador."""
+    try:
+        cfg = TelefoniaConfig.query.filter_by(chave="default").first()
+        if cfg:
+            mode = (cfg.transfer_mode or "ambos").strip().lower()
+            targets = (cfg.transfer_targets or "ambos").strip().lower()
+            return {
+                "transfer_mode": mode if mode in TRANSFER_MODES else "ambos",
+                "transfer_targets": targets if targets in TRANSFER_TARGETS else "ambos",
+                "transfer_queue_announce_enabled": bool(cfg.transfer_queue_announce_enabled),
+                "updated_at": cfg.atualizado_em.isoformat() if cfg.atualizado_em else None,
+            }
+    except Exception:
+        pass
+    return {
+        "transfer_mode": "ambos",
+        "transfer_targets": "ambos",
+        "transfer_queue_announce_enabled": True,
+        "updated_at": None,
+    }
+
+
+def update_telephony_transfer_config(
+    transfer_mode: Optional[str] = None,
+    transfer_targets: Optional[str] = None,
+    transfer_queue_announce_enabled: Optional[bool] = None,
+    reload_ami: bool = True,
+) -> Dict[str, Any]:
+    """Atualiza política global de transferência e resincroniza dialplan Asterisk + Socket.IO."""
+    cfg = TelefoniaConfig.query.filter_by(chave="default").first()
+    if not cfg:
+        cfg = TelefoniaConfig(
+            chave="default",
+            transfer_mode="ambos",
+            transfer_targets="ambos",
+            transfer_queue_announce_enabled=True,
+        )
+        db.session.add(cfg)
+
+    if transfer_mode is not None:
+        normalized_mode = str(transfer_mode).strip().lower()
+        if normalized_mode not in TRANSFER_MODES:
+            raise ValueError("Modo de transferência inválido. Use: desativado, cega, assistida ou ambos.")
+        cfg.transfer_mode = normalized_mode
+
+    if transfer_targets is not None:
+        normalized_targets = str(transfer_targets).strip().lower()
+        if normalized_targets not in TRANSFER_TARGETS:
+            raise ValueError("Destinos de transferência inválidos. Use: filas, ramais ou ambos.")
+        cfg.transfer_targets = normalized_targets
+
+    if transfer_queue_announce_enabled is not None:
+        cfg.transfer_queue_announce_enabled = bool(transfer_queue_announce_enabled)
+
+    db.session.commit()
+    sync_asterisk_custom_configs(reload_ami=reload_ami)
+    payload = cfg.to_dict()
+    emit_telephony_socket("telephony_config_change", payload)
+    return payload
 
 
 def open_ami_client() -> AmiSyncClient:
@@ -738,6 +805,11 @@ def _clean_queue_name_for_speech(name: str) -> str:
     return " ".join(cleaned.split())
 
 
+def build_queue_announce_text(nome_exibicao: str) -> str:
+    spoken = _clean_queue_name_for_speech(nome_exibicao)
+    return f"Você está na fila de {spoken}. Um dos nossos atendentes já vai atendê-lo."
+
+
 def get_active_ura_queues(limit: int = 9) -> List[Dict[str, Any]]:
     rows = (
         TelefoniaFilasConfig.query.filter_by(ativo=True)
@@ -804,7 +876,15 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
 
     if custom_dir and custom_dir.exists() and custom_dir.is_dir():
         try:
-            # 1. Filas customizadas
+            transfer_cfg = get_telephony_transfer_config()
+            announce_enabled = bool(transfer_cfg.get("transfer_queue_announce_enabled", True))
+            active_ura_queues = get_active_ura_queues(limit=50)
+            ensure_default_ura_sounds(custom_dir)
+            if announce_enabled:
+                _sync_queue_announce_audios_best_effort(custom_dir, active_ura_queues)
+            sounds_dir = _ura_custom_sounds_dir(custom_dir)
+
+            # 1. Filas customizadas + anúncios periódicos
             queues_lines = ["; Gerado automaticamente pela WFM API - nao editar manualmente"]
             extens_lines = [
                 "; Gerado automaticamente pela WFM API - nao editar manualmente",
@@ -815,33 +895,176 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                 .order_by(TelefoniaFilasConfig.id)
                 .all()
             )
+            voice_queues: List[TelefoniaFilasConfig] = []
             for q in custom_queues:
                 channel = str(q.canal or "voz").strip().lower()
                 if channel not in TELEPHONY_VOICE_CHANNELS:
                     continue
-                if q.asterisk_queue not in BUILTIN_QUEUES:
+                voice_queues.append(q)
+                announce_wav = sounds_dir / f"fila_{q.asterisk_queue}.wav"
+                announce_base = f"/etc/asterisk/custom/sounds/fila_{q.asterisk_queue}"
+                has_announce_wav = announce_enabled and announce_wav.is_file() and announce_wav.stat().st_size > 44
+
+                if q.asterisk_queue in BUILTIN_QUEUES:
+                    queues_lines.extend(
+                        [
+                            f"[{q.asterisk_queue}](+)",
+                            f"strategy = {q.strategy or 'rrmemory'}",
+                            f"timeout = {int(q.timeout or 20)}",
+                        ]
+                    )
+                else:
                     queues_lines.extend(
                         [
                             f"[{q.asterisk_queue}](queue-base)",
                             f"strategy = {q.strategy or 'rrmemory'}",
                             f"timeout = {int(q.timeout or 20)}",
-                            "",
                         ]
                     )
+                if has_announce_wav:
+                    queues_lines.extend(
+                        [
+                            f"periodic-announce = {announce_base}",
+                            "periodic-announce-frequency = 35",
+                            "relative-periodic-announce = yes",
+                        ]
+                    )
+                queues_lines.append("")
+
                 if q.ramal_acesso and q.asterisk_queue not in BUILTIN_QUEUES:
                     extens_lines.extend(
                         [
-                            f"exten => {q.ramal_acesso},1,NoOp(Entrada direta fila {q.asterisk_queue})",
-                            " same => n,Answer()",
-                            " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)",
-                            f" same => n,Queue({q.asterisk_queue},t,,,300)",
-                            " same => n,Hangup()",
+                            f"exten => {q.ramal_acesso},1,Goto(queues-custom,{q.ramal_acesso},1)",
                             "",
                         ]
                     )
 
+            def _build_consult_rule_lines() -> List[str]:
+                return [
+                    "; Consulta de transferencia assistida autorizada pela API via AstDB",
+                    f"exten => _{CONSULT_DIAL_PREFIX}X.,1,NoOp(Consulta autorizada ${{CALLERID(num)}} -> ${{EXTEN:2}})",
+                    " same => n,Set(T_TARGET=${EXTEN:2})",
+                    " same => n,GotoIf($[\"${DB_EXISTS(transfer_auth/${CALLERID(num)}_${T_TARGET})}\" = \"1\"]?ok:blocked)",
+                    " same => n(ok),Set(TMP=${DB_DELETE(transfer_auth/${CALLERID(num)}_${T_TARGET})})",
+                    " same => n,Set(__AV_CONSULT_TRANSFER=1)",
+                    " same => n,Goto(from-transfer-consult,${T_TARGET},1)",
+                    " same => n(blocked),Playback(ss-noservice)",
+                    " same => n,Hangup(21)",
+                    "",
+                ]
+
+            extens_lines.extend(_build_consult_rule_lines())
+            extens_lines.append("[from-internal-restricted](+)")
+            extens_lines.extend(_build_consult_rule_lines())
+
+            def _append_queue_entry_block(
+                buf: List[str],
+                ext_pattern: str,
+                queue_code: str,
+                label_prefix: str,
+            ) -> None:
+                announce_base = f"/etc/asterisk/custom/sounds/fila_{queue_code}"
+                skip_lbl = f"skip_rec_{queue_code}_{ext_pattern}"
+                play_lbl = f"play_q_{queue_code}_{ext_pattern}"
+                enter_lbl = f"enter_q_{queue_code}_{ext_pattern}"
+                buf.extend(
+                    [
+                        f"exten => {ext_pattern},1,NoOp({label_prefix} {queue_code})",
+                        " same => n,Answer()",
+                        " same => n,Set(CHANNEL(musicclass)=default)",
+                        f" same => n,GotoIf($[\"${{AV_REC_STARTED}}\" = \"1\"]?{skip_lbl})",
+                        " same => n,Set(__AV_REC_STARTED=1)",
+                        " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)",
+                    ]
+                )
+                if announce_enabled:
+                    buf.extend(
+                        [
+                            f" same => n({skip_lbl}),GotoIf($[${{STAT(e,{announce_base}.wav)}} = 1]?{play_lbl}:{enter_lbl})",
+                            f" same => n({play_lbl}),Playback({announce_base})",
+                            f" same => n({enter_lbl}),Queue({queue_code},t,,,300)",
+                        ]
+                    )
+                else:
+                    buf.append(f" same => n({skip_lbl}),Queue({queue_code},t,,,300)")
+                buf.extend([" same => n,Hangup()", ""])
+
+            extens_lines.append("[queues-custom]")
+            for q in voice_queues:
+                if q.ramal_acesso:
+                    _append_queue_entry_block(extens_lines, str(q.ramal_acesso), q.asterisk_queue, "Entrada fila")
+
+            extens_lines.append("[from-transfer]")
+            for q in voice_queues:
+                if q.ramal_acesso:
+                    _append_queue_entry_block(extens_lines, str(q.ramal_acesso), q.asterisk_queue, "Transferencia para fila")
+                if q.asterisk_queue and q.asterisk_queue != q.ramal_acesso:
+                    if q.ramal_acesso:
+                        extens_lines.extend(
+                            [
+                                f"exten => {q.asterisk_queue},1,Goto(from-transfer,{q.ramal_acesso},1)",
+                                "",
+                            ]
+                        )
+                    else:
+                        _append_queue_entry_block(extens_lines, q.asterisk_queue, q.asterisk_queue, "Transferencia para fila")
+
+            extens_lines.extend(
+                [
+                    "exten => _1XXX,1,NoOp(Transferencia para ramal ${EXTEN})",
+                    " same => n,Set(CHANNEL(musicclass)=default)",
+                    " same => n,GotoIf($[\"${AV_REC_STARTED}\" = \"1\"]?skip_rec_ext)",
+                    " same => n,Set(__AV_REC_STARTED=1)",
+                    " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)",
+                    " same => n(skip_rec_ext),Dial(PJSIP/${EXTEN},35,m(default)tT)",
+                    " same => n,Hangup()",
+                    "",
+                    "[from-transfer-consult]",
+                ]
+            )
+            for q in voice_queues:
+                if q.ramal_acesso:
+                    extens_lines.extend(
+                        [
+                            f"exten => {q.ramal_acesso},1,NoOp(Consulta assistida fila {q.asterisk_queue})",
+                            " same => n,Answer()",
+                            " same => n,Set(CHANNEL(musicclass)=default)",
+                            f" same => n,Queue({q.asterisk_queue},t,,,120)",
+                            " same => n,Hangup()",
+                            "",
+                        ]
+                    )
+                if q.asterisk_queue and q.asterisk_queue != q.ramal_acesso:
+                    target_ext = q.ramal_acesso or q.asterisk_queue
+                    if q.ramal_acesso:
+                        extens_lines.extend(
+                            [
+                                f"exten => {q.asterisk_queue},1,Goto(from-transfer-consult,{target_ext},1)",
+                                "",
+                            ]
+                        )
+                    else:
+                        extens_lines.extend(
+                            [
+                                f"exten => {q.asterisk_queue},1,NoOp(Consulta assistida fila {q.asterisk_queue})",
+                                " same => n,Answer()",
+                                " same => n,Set(CHANNEL(musicclass)=default)",
+                                f" same => n,Queue({q.asterisk_queue},t,,,120)",
+                                " same => n,Hangup()",
+                                "",
+                            ]
+                        )
+            extens_lines.extend(
+                [
+                    "exten => _1XXX,1,NoOp(Consulta assistida para ramal ${EXTEN})",
+                    " same => n,Dial(PJSIP/${EXTEN},35,tT)",
+                    " same => n,Hangup()",
+                    "",
+                ]
+            )
+
             # 2. URA dinâmica automática a partir das filas de telefonia ativas no sistema
-            active_ura_queues = get_active_ura_queues()
+            ura_menu_queues = get_active_ura_queues(limit=9)
             extens_lines.extend(
                 [
                     "",
@@ -854,7 +1077,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                     "",
                 ]
             )
-            for q_item in active_ura_queues:
+            for q_item in ura_menu_queues:
                 digit = q_item["digit"]
                 q_name = q_item["asterisk_queue"]
                 confirm_base = f"/etc/asterisk/custom/sounds/ura_confirm_{digit}"
@@ -862,20 +1085,22 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                     [
                         f"exten => {digit},1,NoOp(URA Opcao {digit} -> {q_name})",
                         f" same => n,Playback(${{IF($[${{STAT(e,{confirm_base}.wav)}} = 1]?{confirm_base}:beep)}})",
-                        " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)",
+                        " same => n,Set(__AV_REC_STARTED=1)",
+                        " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)",
                         f" same => n,Queue({q_name},t,,,300)",
                         " same => n,Hangup()",
                         "",
                     ]
                 )
-            if active_ura_queues:
-                first_q = active_ura_queues[0]
+            if ura_menu_queues:
+                first_q = ura_menu_queues[0]
                 first_confirm = f"/etc/asterisk/custom/sounds/ura_confirm_{first_q['digit']}"
                 extens_lines.extend(
                     [
                         f"exten => t,1,NoOp(URA Timeout -> Primeira fila ativa {first_q['asterisk_queue']})",
                         f" same => n,Playback(${{IF($[${{STAT(e,{first_confirm}.wav)}} = 1]?{first_confirm}:beep)}})",
-                        " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)",
+                        " same => n,Set(__AV_REC_STARTED=1)",
+                        " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)",
                         f" same => n,Queue({first_q['asterisk_queue']},t,,,300)",
                         " same => n,Hangup()",
                         "",
@@ -927,8 +1152,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
             (custom_dir / "queues_custom.conf").write_text("\n".join(queues_lines) + "\n", encoding="utf-8")
             (custom_dir / "extensions_custom.conf").write_text("\n".join(extens_lines) + "\n", encoding="utf-8")
             (custom_dir / "pjsip_custom.conf").write_text("\n".join(pjsip_lines) + "\n", encoding="utf-8")
-            ensure_default_ura_sounds(custom_dir)
-            _sync_ura_auto_audio_best_effort(custom_dir, active_ura_queues)
+            _sync_ura_auto_audio_best_effort(custom_dir, ura_menu_queues)
             written_files = ["queues_custom.conf", "extensions_custom.conf", "pjsip_custom.conf"]
         except OSError:
             pass
@@ -1297,6 +1521,8 @@ def generate_ura_auto_audio(
     except OSError:
         pass
 
+    _sync_queue_announce_audios_best_effort(custom_dir, get_active_ura_queues(limit=50), voice=chosen_voice)
+
     sig = _compute_ura_signature(chosen_intro, chosen_voice, use_music, queues, moh_wav)
     new_cfg = {
         "mode": "auto",
@@ -1342,6 +1568,125 @@ def _sync_ura_auto_audio_best_effort(custom_dir: Path, queues: List[Dict[str, An
         )
     except Exception as exc:
         print(f"[URA-TTS] Não foi possível gerar áudio automático (mantendo arquivo atual): {exc}", flush=True)
+
+
+def get_queue_announce_sounds_status(custom_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    sounds_dir = _ura_custom_sounds_dir(custom_dir)
+    queues = get_active_ura_queues(limit=50)
+    rows: List[Dict[str, Any]] = []
+    for q in queues:
+        q_code = str(q["asterisk_queue"]).strip()
+        filename = f"fila_{q_code}.wav"
+        file_path = sounds_dir / filename
+        exists = file_path.is_file() and file_path.stat().st_size > 44
+        info: Dict[str, Any] = {
+            "codigo": q["codigo"],
+            "asterisk_queue": q_code,
+            "nome_exibicao": q["nome_exibicao"],
+            "ramal_acesso": q.get("ramal_acesso"),
+            "filename": filename,
+            "text": build_queue_announce_text(q["nome_exibicao"]),
+            "exists": exists,
+            "duration_seconds": 0.0,
+            "size_bytes": 0,
+            "sample_rate": 0,
+            "channels": 0,
+            "updated_at": None,
+        }
+        if exists:
+            info.update(_wav_metadata(file_path))
+        rows.append(info)
+    return rows
+
+
+def resolve_queue_announce_sound_file(queue_code: str, custom_dir: Optional[Path] = None) -> Optional[Path]:
+    clean = "".join(ch for ch in str(queue_code or "").strip().lower() if ch.isalnum() or ch in ("_", "-"))
+    if not clean:
+        return None
+    cfg = TelefoniaFilasConfig.query.filter(
+        (TelefoniaFilasConfig.codigo == clean) | (TelefoniaFilasConfig.asterisk_queue == clean)
+    ).first()
+    ast_code = cfg.asterisk_queue if cfg else clean
+    candidate = _ura_custom_sounds_dir(custom_dir) / f"fila_{ast_code}.wav"
+    if candidate.is_file() and candidate.stat().st_size > 44:
+        return candidate
+    return None
+
+
+def generate_queue_announce_audios(
+    voice: Optional[str] = None,
+    custom_dir: Optional[Path] = None,
+    queues: Optional[List[Dict[str, Any]]] = None,
+    force: bool = False,
+) -> List[Dict[str, Any]]:
+    """Gera locuções PT-BR individuais para cada fila ativa informando ao chamador em qual setor está."""
+    from services.tts_service import ALLOWED_TTS_VOICES, DEFAULT_TTS_VOICE, synthesize_speech_wav
+
+    ura_cfg = _load_ura_config(custom_dir)
+    chosen_voice = (
+        voice
+        if voice in ALLOWED_TTS_VOICES
+        else (ura_cfg.get("voice") if ura_cfg.get("voice") in ALLOWED_TTS_VOICES else DEFAULT_TTS_VOICE)
+    )
+    active_queues = queues if queues is not None else get_active_ura_queues(limit=50)
+    sounds_dir = _ura_custom_sounds_dir(custom_dir)
+    sounds_dir.mkdir(parents=True, exist_ok=True)
+
+    cache_path = sounds_dir / ".fila_announce_cache.json"
+    cache_map: Dict[str, str] = {}
+    if cache_path.is_file() and not force:
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache_map = {str(k): str(v) for k, v in loaded.items()}
+        except Exception:
+            cache_map = {}
+
+    active_codes = {str(q["asterisk_queue"]).strip() for q in active_queues if q.get("asterisk_queue")}
+    for old_wav in sounds_dir.glob("fila_*.wav"):
+        q_slug = old_wav.stem.replace("fila_", "", 1)
+        if q_slug not in active_codes:
+            try:
+                old_wav.unlink()
+            except OSError:
+                pass
+            cache_map.pop(q_slug, None)
+
+    for q in active_queues:
+        q_slug = str(q.get("asterisk_queue") or "").strip()
+        if not q_slug:
+            continue
+        announce_text = build_queue_announce_text(q.get("nome_exibicao") or q_slug)
+        sig = hashlib.sha256(f"{chosen_voice}|{announce_text}".encode("utf-8")).hexdigest()
+        target_wav = sounds_dir / f"fila_{q_slug}.wav"
+        if not force and target_wav.is_file() and target_wav.stat().st_size > 44 and cache_map.get(q_slug) == sig:
+            continue
+        synthesize_speech_wav(
+            text=announce_text,
+            target_wav=target_wav,
+            voice=chosen_voice,
+            rate="+2%",
+            background_music_wav=None,
+        )
+        cache_map[q_slug] = sig
+
+    try:
+        cache_path.write_text(json.dumps(cache_map, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+    return get_queue_announce_sounds_status(custom_dir=custom_dir)
+
+
+def _sync_queue_announce_audios_best_effort(
+    custom_dir: Optional[Path] = None,
+    queues: Optional[List[Dict[str, Any]]] = None,
+    voice: Optional[str] = None,
+) -> None:
+    try:
+        generate_queue_announce_audios(voice=voice, custom_dir=custom_dir, queues=queues, force=False)
+    except Exception as exc:
+        print(f"[FILA-TTS] Não foi possível gerar áudio de anúncio da fila (mantendo atual): {exc}", flush=True)
 
 
 def save_ura_sound(slot: str, raw_bytes: bytes, source_filename: str = "upload.wav") -> Dict[str, Any]:
@@ -1730,6 +2075,143 @@ def get_team_extensions_summary() -> List[Dict[str, Any]]:
             }
         )
     return rows
+
+
+def resolve_transfer_destination(
+    destino_raw: Any,
+    tipo_destino_raw: Any,
+    current_ramal: str,
+    transfer_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Valida destino de transferência (fila ou ramal ativo) conforme política definida pelo Admin."""
+    cfg = transfer_cfg or get_telephony_transfer_config()
+    allowed_targets = str(cfg.get("transfer_targets") or "ambos").strip().lower()
+    clean_dest = str(destino_raw or "").strip()
+    clean_type = str(tipo_destino_raw or "").strip().lower()
+    if not clean_dest:
+        raise ValueError("Informe o setor (fila) ou atendente (ramal) de destino.")
+
+    queue_match = (
+        TelefoniaFilasConfig.query.filter(
+            TelefoniaFilasConfig.ativo.is_(True),
+            (TelefoniaFilasConfig.codigo == clean_dest.lower())
+            | (TelefoniaFilasConfig.asterisk_queue == clean_dest.lower())
+            | (TelefoniaFilasConfig.ramal_acesso == clean_dest),
+        ).first()
+        if clean_type != "ramal"
+        else None
+    )
+    if queue_match:
+        channel = str(queue_match.canal or "voz").strip().lower()
+        if channel not in TELEPHONY_VOICE_CHANNELS:
+            raise ValueError(f"A fila '{queue_match.nome_exibicao}' não é um setor de telefonia de voz.")
+        if allowed_targets == "ramais":
+            raise PermissionError("O administrador restringiu transferências apenas para ramais/atendentes.")
+        exten = str(queue_match.ramal_acesso or queue_match.asterisk_queue).strip()
+        return {
+            "tipo_destino": "fila",
+            "codigo": queue_match.codigo,
+            "asterisk_queue": queue_match.asterisk_queue,
+            "exten": exten,
+            "label": queue_match.nome_exibicao or queue_match.codigo,
+        }
+
+    ramal_match = (
+        TelefoniaRamais.query.filter_by(ramal=clean_dest, ativo=True).first()
+        if clean_type != "fila"
+        else None
+    )
+    if ramal_match:
+        if allowed_targets == "filas":
+            raise PermissionError("O administrador restringiu transferências apenas para filas/setores.")
+        if str(ramal_match.ramal).strip() == str(current_ramal).strip():
+            raise ValueError("Não é possível transferir a chamada para o seu próprio ramal.")
+        if not ramal_match.webrtc_enabled:
+            raise ValueError(f"O ramal {ramal_match.ramal} está com WebRTC desativado.")
+        return {
+            "tipo_destino": "ramal",
+            "codigo": ramal_match.ramal,
+            "asterisk_queue": None,
+            "exten": ramal_match.ramal,
+            "label": f"{ramal_match.display_name or 'Ramal'} ({ramal_match.ramal})",
+        }
+
+    raise LookupError("Destino de transferência não encontrado ou inativo.")
+
+
+def get_transfer_targets_payload(current_ramal: str) -> Dict[str, Any]:
+    """Lista filas e/ou atendentes disponíveis para transferência de acordo com a regra do Admin."""
+    cfg = get_telephony_transfer_config()
+    mode = str(cfg.get("transfer_mode") or "ambos").strip().lower()
+    allowed_targets = str(cfg.get("transfer_targets") or "ambos").strip().lower()
+
+    filas_out: List[Dict[str, Any]] = []
+    if mode != "desativado" and allowed_targets in ("filas", "ambos"):
+        live_by_code = {str(item.get("codigo") or ""): item for item in get_live_queues(include_inactive=False)}
+        rows = (
+            TelefoniaFilasConfig.query.filter_by(ativo=True)
+            .order_by(TelefoniaFilasConfig.id.asc())
+            .all()
+        )
+        for q in rows:
+            channel = str(q.canal or "voz").strip().lower()
+            if channel not in TELEPHONY_VOICE_CHANNELS:
+                continue
+            live = live_by_code.get(q.codigo) or {}
+            filas_out.append(
+                {
+                    "id": q.id,
+                    "codigo": q.codigo,
+                    "asterisk_queue": q.asterisk_queue,
+                    "nome": q.nome_exibicao,
+                    "ramal_acesso": q.ramal_acesso,
+                    "available": int(live.get("available") or 0),
+                    "talking": int(live.get("talking") or 0),
+                    "waiting": int(live.get("waiting") or 0),
+                    "loggedIn": int(live.get("loggedIn") or 0),
+                }
+            )
+
+    ramais_out: List[Dict[str, Any]] = []
+    if mode != "desativado" and allowed_targets in ("ramais", "ambos"):
+        active_codes = get_active_queue_codes()
+        summary = get_team_extensions_summary()
+        for item in summary:
+            if not item.get("ativo", True) or not item.get("webrtc_enabled", True):
+                continue
+            if str(item.get("ramal") or "").strip() == str(current_ramal).strip():
+                continue
+            reg_status = str(item.get("status_registro") or "offline").strip().lower()
+            is_reg = reg_status in ("registered", "reachable", "created", "updated")
+            is_online = bool(item.get("online"))
+            g_status = str(item.get("globalStatus") or ("idle" if is_online else "offline")).strip().lower()
+            ramais_out.append(
+                {
+                    "id": item.get("id"),
+                    "ramal": item.get("ramal"),
+                    "display_name": item.get("display_name") or f"Ramal {item.get('ramal')}",
+                    "perfil": item.get("perfil"),
+                    "categoria_perfil": item.get("categoria_perfil"),
+                    "queues": filter_active_queue_codes(item.get("queues_vinculadas") or [], active_codes=active_codes),
+                    "online": is_online,
+                    "globalStatus": g_status,
+                    "atividade_atual": item.get("atividade_atual") or ("Disponível" if is_online else ("WebRTC Pronto" if is_reg else "Desconectado")),
+                    "status_registro": reg_status,
+                    "webrtc_registered": is_reg,
+                }
+            )
+        ramais_out.sort(
+            key=lambda x: (
+                0 if (x["online"] and x["globalStatus"] == "idle") else (1 if x["webrtc_registered"] else 2),
+                str(x.get("display_name") or ""),
+            )
+        )
+
+    return {
+        "config": cfg,
+        "filas": filas_out,
+        "ramais": ramais_out,
+    }
 
 
 def parse_time_value(raw: Any) -> Optional[time]:

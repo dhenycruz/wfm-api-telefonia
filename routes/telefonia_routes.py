@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from flask import Blueprint, g, jsonify, request, send_file
 
 from config import Config
@@ -29,6 +30,7 @@ from services.telephony_service import (
     enrich_user_dict,
     filter_active_queue_codes,
     find_inactive_queue_codes,
+    generate_queue_announce_audios,
     generate_ura_auto_audio,
     get_active_queue_codes,
     get_live_active_calls,
@@ -36,9 +38,12 @@ from services.telephony_service import (
     get_live_pauses,
     get_live_queues,
     get_next_queue_extension,
+    get_queue_announce_sounds_status,
     get_redis_agent_state,
     get_station_payload,
     get_team_extensions_summary,
+    get_telephony_transfer_config,
+    get_transfer_targets_payload,
     get_ura_automation_options,
     get_ura_sounds_status,
     is_ramal_webrtc_registered,
@@ -46,6 +51,8 @@ from services.telephony_service import (
     open_ami_client,
     parse_queue_codes,
     resolve_default_active_queue_csv,
+    resolve_queue_announce_sound_file,
+    resolve_transfer_destination,
     resolve_ura_sound_file,
     resolve_user_extension,
     restore_ura_sound,
@@ -54,6 +61,8 @@ from services.telephony_service import (
     sync_asterisk_custom_configs,
     sync_collaborator_bindings,
     update_agent_redis_optimistic,
+    update_telephony_transfer_config,
+    CONSULT_DIAL_PREFIX,
 )
 
 telefonia_bp = Blueprint("telefonia_bp", __name__)
@@ -759,6 +768,46 @@ def operador_discar():
         return jsonify({"erro": f"Falha ao iniciar chamada na AMI: {exc}"}), 503
 
 
+def _find_agent_active_channel_and_peer(channels: list, ramal: str) -> tuple[str | None, str | None, str | None]:
+    prefix = f"PJSIP/{ramal}-"
+
+    def _bridge_of(ch: dict) -> str:
+        return str(ch.get("BridgeId") or ch.get("Bridgeid") or "").strip()
+
+    def _is_consult_ch(ch: dict) -> int:
+        ctx = str(ch.get("Context") or "").strip().lower()
+        ext = str(ch.get("Exten") or "").strip()
+        return 1 if (ctx == "from-transfer-consult" or ext.startswith(CONSULT_DIAL_PREFIX)) else 0
+
+    candidates = [
+        ch
+        for ch in channels or []
+        if str(ch.get("Channel") or "").startswith(prefix) and _bridge_of(ch)
+    ]
+    if not candidates:
+        candidates = [
+            ch
+            for ch in channels or []
+            if str(ch.get("Channel") or "").startswith(prefix)
+            and str(ch.get("ChannelStateDesc") or ch.get("ChannelState") or "").strip().lower() in ("up", "6")
+        ]
+    if not candidates:
+        return None, None, None
+
+    candidates.sort(key=lambda ch: (_is_consult_ch(ch), str(ch.get("Uniqueid") or "")))
+    chosen = candidates[0]
+    agent_ch = str(chosen.get("Channel") or "").strip()
+    bridge_id = _bridge_of(chosen) or None
+    peer_ch = None
+    if bridge_id:
+        for ch in channels or []:
+            other_name = str(ch.get("Channel") or "").strip()
+            if _bridge_of(ch) == bridge_id and other_name and other_name != agent_ch:
+                peer_ch = other_name
+                break
+    return agent_ch, peer_ch, bridge_id
+
+
 @telefonia_bp.route("/telefonia/operador/desligar", methods=["POST"])
 def operador_desligar():
     data = request.get_json(silent=True) or {}
@@ -772,6 +821,216 @@ def operador_desligar():
         return jsonify({"mensagem": "Chamada encerrada.", "channel": channel, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao encerrar canal na AMI: {exc}"}), 503
+
+
+@telefonia_bp.route("/telefonia/config", methods=["GET"])
+def obter_configuracao_telefonia():
+    payload = get_telephony_transfer_config()
+    if _is_manager() or request.args.get("include_sounds") in ("1", "true", "True"):
+        payload["queue_announces"] = get_queue_announce_sounds_status()
+    return jsonify(payload), 200
+
+
+@telefonia_bp.route("/telefonia/config", methods=["PUT", "PATCH"])
+@require_profiles("admin", "administrador")
+def atualizar_configuracao_telefonia():
+    data = request.get_json(silent=True) or {}
+    try:
+        updated = update_telephony_transfer_config(
+            transfer_mode=data.get("transfer_mode"),
+            transfer_targets=data.get("transfer_targets"),
+            transfer_queue_announce_enabled=data.get("transfer_queue_announce_enabled"),
+            reload_ami=True,
+        )
+    except ValueError as exc:
+        return jsonify({"erro": str(exc)}), 400
+
+    return jsonify(
+        {
+            "mensagem": "Política de transferências atualizada e aplicada na operação.",
+            **updated,
+            "queue_announces": get_queue_announce_sounds_status(),
+        }
+    ), 200
+
+
+@telefonia_bp.route("/telefonia/filas/audios/gerar", methods=["POST"])
+@require_profiles("admin", "administrador", "planejamento_trafego")
+def gerar_audios_filas():
+    data = request.get_json(silent=True) or {}
+    try:
+        audios = generate_queue_announce_audios(
+            voice=data.get("voice"),
+            force=bool(data.get("force", True)),
+        )
+        sync_asterisk_custom_configs(reload_ami=True)
+        return jsonify(
+            {
+                "mensagem": "Locuções de identificação das filas geradas e sincronizadas.",
+                "audios": audios,
+            }
+        ), 200
+    except ValueError as exc:
+        return jsonify({"erro": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"erro": str(exc)}), 503
+
+
+@telefonia_bp.route("/telefonia/filas/<string:queue_code>/audio", methods=["GET"])
+@require_profiles("admin", "administrador", "planejamento_trafego", "supervisor", "coordenacao", "gerencial")
+def baixar_audio_fila(queue_code: str):
+    file_path = resolve_queue_announce_sound_file(queue_code)
+    if not file_path:
+        return jsonify({"erro": "Áudio informativo desta fila ainda não foi gerado."}), 404
+    as_download = request.args.get("download") in ("1", "true", "True")
+    return send_file(
+        file_path,
+        mimetype="audio/wav",
+        as_attachment=as_download,
+        download_name=file_path.name,
+        conditional=True,
+    )
+
+
+@telefonia_bp.route("/telefonia/transferir/destinos", methods=["GET"])
+def listar_destinos_transferencia():
+    ramal_param = request.args.get("ramal") if _is_manager() else None
+    ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_param)
+    if not ramal_cfg:
+        return jsonify({"erro": "Nenhum ramal WebRTC vinculado a este usuário."}), 404
+    return jsonify(get_transfer_targets_payload(ramal_cfg.ramal)), 200
+
+
+@telefonia_bp.route("/telefonia/operador/transferir", methods=["POST"])
+def operador_transferencia_cega():
+    data = request.get_json(silent=True) or {}
+    ramal_override = data.get("ramal") if _is_manager() else None
+    ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_override)
+    if not ramal_cfg:
+        return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
+
+    cfg = get_telephony_transfer_config()
+    mode = str(cfg.get("transfer_mode") or "ambos").strip().lower()
+    if mode == "desativado":
+        return jsonify({"erro": "Transferências estão desativadas pelo administrador."}), 403
+    if mode == "assistida":
+        return jsonify({"erro": "O administrador liberou apenas Transferência Assistida para esta operação."}), 403
+
+    try:
+        target = resolve_transfer_destination(
+            data.get("destino"),
+            data.get("tipo_destino"),
+            ramal_cfg.ramal,
+            transfer_cfg=cfg,
+        )
+    except PermissionError as exc:
+        return jsonify({"erro": str(exc)}), 403
+    except LookupError as exc:
+        return jsonify({"erro": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"erro": str(exc)}), 400
+
+    try:
+        with open_ami_client() as ami:
+            channels = ami.core_show_channels()
+            agent_ch, peer_ch, _bridge_id = _find_agent_active_channel_and_peer(channels, ramal_cfg.ramal)
+            if not agent_ch:
+                return jsonify({"erro": "Nenhuma chamada ativa conectada neste ramal para transferir."}), 409
+
+            resp = ami.blind_transfer(
+                channel=agent_ch,
+                context="from-transfer",
+                exten=target["exten"],
+            )
+            if not _ami_succeeded(resp):
+                if peer_ch:
+                    redir = ami.redirect(
+                        channel=peer_ch,
+                        context="from-transfer",
+                        exten=target["exten"],
+                        priority=1,
+                    )
+                    if not _ami_succeeded(redir):
+                        return jsonify(
+                            {"erro": (redir or {}).get("Message") or (resp or {}).get("Message") or "Falha ao transferir chamada no Asterisk."}
+                        ), 409
+                    try:
+                        ami.hangup(channel=agent_ch)
+                    except Exception:
+                        pass
+                    resp = redir
+                else:
+                    return jsonify(
+                        {"erro": (resp or {}).get("Message") or "Chamada ainda não está em ponte para transferência."}
+                    ), 409
+
+        return jsonify(
+            {
+                "mensagem": f"Chamada transferida para {target['label']}.",
+                "modo": "cega",
+                "destino": target,
+                "channel": agent_ch,
+                "ami": resp,
+            }
+        ), 200
+    except (AmiError, OSError) as exc:
+        return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
+
+
+@telefonia_bp.route("/telefonia/operador/transferir/consulta", methods=["POST"])
+def operador_iniciar_consulta_transferencia():
+    data = request.get_json(silent=True) or {}
+    ramal_override = data.get("ramal") if _is_manager() else None
+    ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_override)
+    if not ramal_cfg:
+        return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
+
+    cfg = get_telephony_transfer_config()
+    mode = str(cfg.get("transfer_mode") or "ambos").strip().lower()
+    if mode == "desativado":
+        return jsonify({"erro": "Transferências estão desativadas pelo administrador."}), 403
+    if mode == "cega":
+        return jsonify({"erro": "O administrador liberou apenas Transferência Cega para esta operação."}), 403
+
+    try:
+        target = resolve_transfer_destination(
+            data.get("destino"),
+            data.get("tipo_destino"),
+            ramal_cfg.ramal,
+            transfer_cfg=cfg,
+        )
+    except PermissionError as exc:
+        return jsonify({"erro": str(exc)}), 403
+    except LookupError as exc:
+        return jsonify({"erro": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"erro": str(exc)}), 400
+
+    try:
+        with open_ami_client() as ami:
+            channels = ami.core_show_channels()
+            agent_ch, _peer_ch, _bridge_id = _find_agent_active_channel_and_peer(channels, ramal_cfg.ramal)
+            if not agent_ch:
+                return jsonify({"erro": "Nenhuma chamada ativa conectada neste ramal para iniciar consulta."}), 409
+
+            auth_resp = ami.db_put(
+                family="transfer_auth",
+                key=f"{ramal_cfg.ramal}_{target['exten']}",
+                val=str(int(time.time())),
+            )
+            if not _ami_succeeded(auth_resp):
+                return jsonify({"erro": (auth_resp or {}).get("Message") or "Falha ao autorizar consulta no Asterisk."}), 502
+
+        return jsonify(
+            {
+                "autorizado": True,
+                "modo": "assistida",
+                "dial_target": f"{CONSULT_DIAL_PREFIX}{target['exten']}",
+                "destino": target,
+            }
+        ), 200
+    except (AmiError, OSError) as exc:
+        return jsonify({"erro": f"Falha ao comunicar com Asterisk AMI: {exc}"}), 503
 
 
 @telefonia_bp.route("/telefonia/supervisor/operadores", methods=["GET"])

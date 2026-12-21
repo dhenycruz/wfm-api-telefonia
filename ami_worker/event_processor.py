@@ -89,6 +89,9 @@ class AmiEventProcessor:
         self._agents_state: Dict[str, Dict[str, Any]] = {}
         self._active_calls: Dict[str, Dict[str, Any]] = {}
         self._internal_calls: Dict[str, Dict[str, Any]] = {}
+        self._uniqueid_aliases: Dict[str, str] = {}
+        self._transfer_leg_counters: Dict[str, int] = {}
+        self._consult_queue_uids: set[str] = set()
         self._events_count = 0
 
     def _emit(self, event_name: str, payload: Dict[str, Any]) -> None:
@@ -502,6 +505,8 @@ class AmiEventProcessor:
             "DialBegin": self._on_dial_begin,
             "DialEnd": self._on_dial_end,
             "Hangup": self._on_hangup,
+            "BlindTransfer": self._on_blind_transfer,
+            "AttendedTransfer": self._on_attended_transfer,
             "QueueMemberAdded": self._on_queue_member_added,
             "QueueMemberRemoved": self._on_queue_member_removed,
             "QueueMemberPause": self._on_queue_member_pause,
@@ -600,7 +605,8 @@ class AmiEventProcessor:
             return
 
         context = (event.get("Context") or "").strip()
-        exten = (event.get("Exten") or "").strip()
+        raw_exten = (event.get("Exten") or "").strip()
+        exten = raw_exten[2:] if raw_exten.startswith("*9") else raw_exten
         application = (event.get("Application") or "").strip()
         if application == "AppQueue" or context.startswith("ura-") or exten in ("*43", "7000"):
             return
@@ -620,10 +626,14 @@ class AmiEventProcessor:
             return
 
         dest_cfg = TelefoniaRamais.query.filter_by(ramal=dest_ramal).first()
-        if not dest_cfg and context != "from-internal":
+        if not dest_cfg and context not in ("from-internal", "from-transfer", "from-transfer-consult"):
             return
         # Ignora discagem direta para ramal de acesso a fila (6001..6004 etc.)
         if TelefoniaFilasConfig.query.filter_by(ramal_acesso=dest_ramal).first():
+            return
+        if TelefoniaFilasConfig.query.filter(
+            (TelefoniaFilasConfig.ramal_acesso == exten) | (TelefoniaFilasConfig.codigo == exten)
+        ).first():
             return
 
         ts = now_sp()
@@ -801,7 +811,18 @@ class AmiEventProcessor:
             call_row.queuecallerexitat = ts
             call_row.queuecallerexitreason = (event.get("Cause-txt") or "HANGUP").strip()
             call_row.updatedat = ts
-            self._emit("agent_status_change", agent)
+            self._emit(
+                "call_event",
+                {
+                    "event": "internal_missed",
+                    "uniqueid": call_row.uniqueid,
+                    "calleridnum": call_row.calleridnum,
+                    "ramal": call_row.connectedlinenum,
+                    "disposition": "NO ANSWER",
+                    "holdtime": call_row.holdtime or 0,
+                    "timestamp": ts.isoformat(),
+                },
+            )
 
     def _on_peer_status(self, event: Dict[str, str]) -> None:
         ramal = extract_ramal_from_interface(event.get("Peer"))
@@ -1000,10 +1021,162 @@ class AmiEventProcessor:
             self._recompute_queue_counters(queue_code)
         self._emit("agent_status_change", agent_payload)
 
+    def _resolve_report_uid(self, uniqueid: str) -> str:
+        return self._uniqueid_aliases.get(uniqueid, uniqueid)
+
+    def _resolve_transfer_destination_label(
+        self,
+        raw_exten: Optional[str],
+        channel_raw: Optional[str] = None,
+    ) -> str:
+        clean = str(raw_exten or "").strip()
+        if clean.startswith("*9"):
+            clean = clean[2:].strip()
+        if clean:
+            cfg = TelefoniaFilasConfig.query.filter(
+                (TelefoniaFilasConfig.ramal_acesso == clean)
+                | (TelefoniaFilasConfig.codigo == clean.lower())
+                | (TelefoniaFilasConfig.asterisk_queue == clean.lower())
+            ).first()
+            if cfg:
+                return cfg.codigo
+            return clean
+        ext_from_chan = extract_ramal_from_interface(channel_raw)
+        if ext_from_chan:
+            cfg = TelefoniaFilasConfig.query.filter(
+                (TelefoniaFilasConfig.ramal_acesso == ext_from_chan)
+                | (TelefoniaFilasConfig.codigo == ext_from_chan.lower())
+            ).first()
+            return cfg.codigo if cfg else ext_from_chan
+        return ""
+
+    def _find_transfer_call_row(
+        self,
+        candidate_uids: List[str],
+        linkedid: str,
+        exclude_uids: Optional[List[str]] = None,
+    ) -> Optional[CallsReport]:
+        excluded = {u for u in (exclude_uids or []) if u}
+        for uid in candidate_uids:
+            if not uid or uid in excluded:
+                continue
+            resolved = self._resolve_report_uid(uid)
+            row = CallsReport.query.filter_by(uniqueid=resolved).first()
+            if row:
+                return row
+            row = CallsReport.query.filter_by(uniqueid=uid).first()
+            if row:
+                return row
+        if linkedid:
+            q = CallsReport.query.filter_by(linkedid=linkedid)
+            for ex in excluded:
+                q = q.filter(CallsReport.uniqueid != ex)
+            row = q.order_by(CallsReport.createdat.desc(), CallsReport.id_bd.desc()).first()
+            if row:
+                return row
+        return None
+
+    def _on_blind_transfer(self, event: Dict[str, str]) -> None:
+        result = (event.get("Result") or "").strip().lower()
+        if result and result != "success":
+            return
+
+        transferee_uid = (event.get("TransfereeUniqueid") or "").strip()
+        transferer_uid = (event.get("TransfererUniqueid") or "").strip()
+        linkedid = (event.get("TransfereeLinkedid") or event.get("TransfererLinkedid") or transferee_uid).strip()
+        transferer_ramal = (
+            (event.get("TransfererCallerIDNum") or "").strip()
+            or extract_ramal_from_interface(event.get("TransfererChannel"))
+        )
+        dest_label = self._resolve_transfer_destination_label(
+            event.get("Extension"),
+            event.get("TransferTargetChannel"),
+        )
+        if not dest_label:
+            return
+
+        ts = now_sp()
+        call_row = self._find_transfer_call_row([transferee_uid, transferer_uid], linkedid)
+        if call_row:
+            call_row.transfer = True
+            call_row.transfertype = "BLIND"
+            call_row.transferexten = dest_label[:100]
+            call_row.transferuniqueid = (transferee_uid or linkedid)[:100]
+            call_row.updatedat = ts
+
+        self._emit(
+            "call_event",
+            {
+                "event": "transferred",
+                "transfertype": "BLIND",
+                "uniqueid": call_row.uniqueid if call_row else transferee_uid,
+                "linkedid": linkedid,
+                "dest": dest_label,
+                "ramal": transferer_ramal,
+                "timestamp": ts.isoformat(),
+            },
+        )
+
+    def _on_attended_transfer(self, event: Dict[str, str]) -> None:
+        result = (event.get("Result") or "").strip().lower()
+        if result and result != "success":
+            return
+
+        transferee_uid = (event.get("TransfereeUniqueid") or "").strip()
+        orig_uid = (event.get("OrigTransfererUniqueid") or "").strip()
+        second_uid = (event.get("SecondTransfererUniqueid") or "").strip()
+        target_uid = (event.get("TransferTargetUniqueid") or "").strip()
+        linkedid = (
+            event.get("TransfereeLinkedid")
+            or event.get("OrigTransfererLinkedid")
+            or transferee_uid
+            or orig_uid
+        ).strip()
+        transferer_ramal = (
+            (event.get("OrigTransfererCallerIDNum") or "").strip()
+            or extract_ramal_from_interface(event.get("OrigTransfererChannel"))
+        )
+        dest_label = self._resolve_transfer_destination_label(
+            event.get("SecondTransfererExten") or event.get("Extension") or event.get("TransferTargetCallerIDNum"),
+            event.get("TransferTargetChannel"),
+        )
+        if not dest_label:
+            dest_label = extract_ramal_from_interface(event.get("DestTransfererChannel"))
+
+        ts = now_sp()
+        call_row = self._find_transfer_call_row(
+            [transferee_uid, orig_uid],
+            linkedid,
+            exclude_uids=[second_uid, target_uid],
+        )
+        if call_row:
+            call_row.transfer = True
+            call_row.transfertype = "ATTENDED"
+            if dest_label:
+                call_row.transferexten = dest_label[:100]
+            call_row.transferuniqueid = (target_uid or second_uid or linkedid)[:100]
+            call_row.updatedat = ts
+
+        self._emit(
+            "call_event",
+            {
+                "event": "transferred",
+                "transfertype": "ATTENDED",
+                "uniqueid": call_row.uniqueid if call_row else transferee_uid,
+                "linkedid": linkedid,
+                "dest": dest_label,
+                "ramal": transferer_ramal,
+                "timestamp": ts.isoformat(),
+            },
+        )
+
     def _on_queue_caller_join(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
         queue_code = (event.get("Queue") or "").strip()
         if not uniqueid or not queue_code:
+            return
+        if (event.get("Context") or "").strip() == "from-transfer-consult":
+            self._consult_queue_uids.add(uniqueid)
             return
 
         ts = now_sp()
@@ -1011,12 +1184,28 @@ class AmiEventProcessor:
         caller_name = (event.get("CallerIDName") or "").strip()
         position = _to_int(event.get("Position"), 1)
         count = _to_int(event.get("Count"), 1)
+        linkedid = (event.get("Linkedid") or uniqueid).strip()
 
-        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        existing = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        report_uid = uniqueid
+        if existing and existing.queue and (
+            existing.queue != queue_code or existing.transfer or existing.queuecallercomplete
+        ):
+            leg = self._transfer_leg_counters.get(uniqueid, 1) + 1
+            while CallsReport.query.filter_by(uniqueid=f"{uniqueid}:t{leg}").first():
+                leg += 1
+            self._transfer_leg_counters[uniqueid] = leg
+            report_uid = f"{uniqueid}:t{leg}"
+            self._uniqueid_aliases[uniqueid] = report_uid
+            call_row = None
+        else:
+            call_row = existing
+            self._uniqueid_aliases.pop(uniqueid, None)
+
         if not call_row:
             call_row = CallsReport(
-                uniqueid=uniqueid,
-                linkedid=event.get("Linkedid") or uniqueid,
+                uniqueid=report_uid,
+                linkedid=linkedid,
                 type="inbound",
                 calleridnum=caller_num,
                 calleridname=caller_name,
@@ -1043,8 +1232,9 @@ class AmiEventProcessor:
             call_row.updatedat = ts
 
         active_call = {
-            "uniqueid": uniqueid,
-            "linkedid": event.get("Linkedid") or uniqueid,
+            "uniqueid": report_uid,
+            "raw_uniqueid": uniqueid,
+            "linkedid": linkedid,
             "queue": queue_code,
             "calleridnum": caller_num,
             "calleridname": caller_name,
@@ -1053,7 +1243,7 @@ class AmiEventProcessor:
             "status": "waiting",
             "joined_at": ts.isoformat(),
         }
-        self._save_active_call(uniqueid, active_call)
+        self._save_active_call(report_uid, active_call)
 
         q_state = self._get_queue_state(queue_code)
         q_state["waiting"] = max(_to_int(q_state.get("waiting")) + 1, count)
@@ -1066,6 +1256,9 @@ class AmiEventProcessor:
 
     def _on_agent_called(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
+        if uniqueid in self._consult_queue_uids:
+            return
+        report_uid = self._resolve_report_uid(uniqueid)
         queue_code = (event.get("Queue") or "").strip()
         ramal = extract_ramal_from_interface(event.get("Interface") or event.get("DestChannel") or event.get("MemberName"))
         if not ramal:
@@ -1073,7 +1266,7 @@ class AmiEventProcessor:
 
         payload = {
             "event": "ringing",
-            "uniqueid": uniqueid,
+            "uniqueid": report_uid,
             "queue": queue_code,
             "ramal": ramal,
             "calleridnum": (event.get("CallerIDNum") or "").strip(),
@@ -1084,6 +1277,9 @@ class AmiEventProcessor:
 
     def _on_agent_connect(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
+        if uniqueid in self._consult_queue_uids:
+            return
+        report_uid = self._resolve_report_uid(uniqueid)
         queue_code = (event.get("Queue") or "").strip()
         ramal = extract_ramal_from_interface(event.get("Interface") or event.get("MemberName") or event.get("DestChannel"))
         if not uniqueid or not ramal:
@@ -1093,10 +1289,10 @@ class AmiEventProcessor:
         hold_time = _to_int(event.get("HoldTime"), 0)
         op = self._resolve_operator(ramal)
 
-        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        call_row = CallsReport.query.filter_by(uniqueid=report_uid).first()
         if not call_row:
             call_row = CallsReport(
-                uniqueid=uniqueid,
+                uniqueid=report_uid,
                 linkedid=event.get("Linkedid") or uniqueid,
                 type="inbound",
                 calleridnum=event.get("CallerIDNum"),
@@ -1120,7 +1316,8 @@ class AmiEventProcessor:
         self._transition_timeline(op, "talking", ts, motivo_pausa=queue_code)
 
         active_call = {
-            "uniqueid": uniqueid,
+            "uniqueid": report_uid,
+            "raw_uniqueid": uniqueid,
             "queue": queue_code,
             "ramal": ramal,
             "matricula": op["matricula"],
@@ -1130,7 +1327,7 @@ class AmiEventProcessor:
             "holdtime": hold_time,
             "answered_at": ts.isoformat(),
         }
-        self._save_active_call(uniqueid, active_call)
+        self._save_active_call(report_uid, active_call)
 
         existing = self._get_agent_state(ramal) or {}
         queues = list(existing.get("activeQueues") or [])
@@ -1159,6 +1356,10 @@ class AmiEventProcessor:
 
     def _on_agent_complete(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
+        if uniqueid in self._consult_queue_uids:
+            self._consult_queue_uids.discard(uniqueid)
+            return
+        report_uid = self._resolve_report_uid(uniqueid)
         queue_code = (event.get("Queue") or "").strip()
         ramal = extract_ramal_from_interface(event.get("Interface") or event.get("MemberName"))
         if not uniqueid:
@@ -1169,7 +1370,7 @@ class AmiEventProcessor:
         talk_time = _to_int(event.get("TalkTime"), 0)
         reason = (event.get("Reason") or "").strip().lower()
 
-        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        call_row = CallsReport.query.filter_by(uniqueid=report_uid).first()
         if call_row:
             call_row.queuecallercomplete = True
             call_row.queuecallercompleteat = ts
@@ -1181,10 +1382,12 @@ class AmiEventProcessor:
             call_row.disposition = "ANSWERED"
             if reason == "transfer":
                 call_row.transfer = True
-                call_row.transfertype = "TRANSFER"
+                if not call_row.transfertype:
+                    call_row.transfertype = "TRANSFER"
             call_row.updatedat = ts
 
-        self._remove_active_call(uniqueid)
+        self._remove_active_call(report_uid)
+        self._uniqueid_aliases.pop(uniqueid, None)
 
         if ramal:
             op = self._resolve_operator(ramal)
@@ -1231,7 +1434,7 @@ class AmiEventProcessor:
             "call_event",
             {
                 "event": "completed",
-                "uniqueid": uniqueid,
+                "uniqueid": report_uid,
                 "queue": queue_code,
                 "ramal": ramal,
                 "talktime": talk_time,
@@ -1242,6 +1445,10 @@ class AmiEventProcessor:
 
     def _on_queue_caller_abandon(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
+        if uniqueid in self._consult_queue_uids:
+            self._consult_queue_uids.discard(uniqueid)
+            return
+        report_uid = self._resolve_report_uid(uniqueid)
         queue_code = (event.get("Queue") or "").strip()
         if not uniqueid or not queue_code:
             return
@@ -1251,10 +1458,10 @@ class AmiEventProcessor:
         position = _to_int(event.get("Position"), 1)
         orig_pos = _to_int(event.get("OriginalPosition"), position)
 
-        call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
+        call_row = CallsReport.query.filter_by(uniqueid=report_uid).first()
         if not call_row:
             call_row = CallsReport(
-                uniqueid=uniqueid,
+                uniqueid=report_uid,
                 linkedid=event.get("Linkedid") or uniqueid,
                 type="inbound",
                 calleridnum=event.get("CallerIDNum"),
@@ -1278,7 +1485,8 @@ class AmiEventProcessor:
         call_row.disposition = "ABANDONED"
         call_row.updatedat = ts
 
-        self._remove_active_call(uniqueid)
+        self._remove_active_call(report_uid)
+        self._uniqueid_aliases.pop(uniqueid, None)
 
         q_state = self._get_queue_state(queue_code)
         q_state["waiting"] = max(0, _to_int(q_state.get("waiting")) - 1)
@@ -1294,7 +1502,7 @@ class AmiEventProcessor:
             "call_event",
             {
                 "event": "abandoned",
-                "uniqueid": uniqueid,
+                "uniqueid": report_uid,
                 "queue": queue_code,
                 "holdtime": hold_time,
                 "timestamp": ts.isoformat(),
@@ -1303,11 +1511,15 @@ class AmiEventProcessor:
 
     def _on_queue_caller_leave(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
+        if uniqueid in self._consult_queue_uids:
+            self._consult_queue_uids.discard(uniqueid)
+            return
+        report_uid = self._resolve_report_uid(uniqueid) if uniqueid else ""
         queue_code = (event.get("Queue") or "").strip()
         if not queue_code:
             return
-        if uniqueid:
-            self._remove_active_call(uniqueid)
+        if report_uid:
+            self._remove_active_call(report_uid)
 
         q_state = self._get_queue_state(queue_code)
         q_state["waiting"] = _to_int(event.get("Count"), max(0, _to_int(q_state.get("waiting")) - 1))

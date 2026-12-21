@@ -16,37 +16,45 @@ exten => *43,1,NoOp(Teste de Eco WebRTC - ${CALLERID(all)})
 
 ; Chamadas diretas entre ramais WebRTC (1000-1999) com gravacao quando atendida
 exten => _1XXX,1,NoOp(Chamada interna para ramal ${EXTEN})
- same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Dial(PJSIP/${EXTEN},30,tT)
  same => n,Hangup()
 
-; Acesso direto às filas para teste interno (6001..6004)
+; Acesso às filas: prioriza contexto dinâmico gerado pela API (com áudio do setor), com fallback local
+exten => _6XXX,1,GotoIf($["${DIALPLAN_EXISTS(queues-custom,${EXTEN},1)}" = "1"]?queues-custom,${EXTEN},1:queues-fallback,${EXTEN},1)
+
+; URA de teste (7000) — usa menu dinâmico gerado pela WFM API quando presente
+exten => 7000,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
+
+[queues-fallback]
 exten => 6001,1,NoOp(Entrada direta fila atendimento_n1)
  same => n,Answer()
- same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(atendimento_n1,t,,,300)
  same => n,Hangup()
 
 exten => 6002,1,NoOp(Entrada direta fila suporte_n2)
  same => n,Answer()
- same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(suporte_n2,t,,,300)
  same => n,Hangup()
 
 exten => 6003,1,NoOp(Entrada direta fila retencao)
  same => n,Answer()
- same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(retencao,t,,,300)
  same => n,Hangup()
 
 exten => 6004,1,NoOp(Entrada direta fila comercial)
  same => n,Answer()
- same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+ same => n,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(comercial,t,,,300)
  same => n,Hangup()
-
-; URA de teste (7000) — usa menu dinâmico gerado pela WFM API quando presente
-exten => 7000,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
 
 [from-internal-restricted]
 ; Ramal sem permissao do Admin para ligacoes internas:
@@ -65,23 +73,28 @@ exten => s,1,NoOp(URA Principal Fallback - Entrada ${CALLERID(num)})
  same => n,Background(/etc/asterisk/custom/sounds/ura_principal)
  same => n,WaitExten(8)
 
-exten => 1,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+exten => 1,1,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(atendimento_n1,t,,,300)
  same => n,Hangup()
 
-exten => 2,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+exten => 2,1,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(suporte_n2,t,,,300)
  same => n,Hangup()
 
-exten => 3,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+exten => 3,1,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(retencao,t,,,300)
  same => n,Hangup()
 
-exten => 4,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+exten => 4,1,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(comercial,t,,,300)
  same => n,Hangup()
 
-exten => t,1,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,b)
+exten => t,1,Set(__AV_REC_STARTED=1)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)
  same => n,Queue(atendimento_n1,t,,,300)
  same => n,Hangup()
 

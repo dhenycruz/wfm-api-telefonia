@@ -18,6 +18,7 @@ from database.models import (
     FilasTelefonia,
     Funcionarios,
     PermissaoPerfil,
+    TelefoniaConfig,
     TelefoniaFilasConfig,
     TelefoniaPausasConfig,
     TelefoniaRamais,
@@ -134,6 +135,9 @@ def _ensure_postgres_compat_columns():
         "ALTER TABLE telefonia_filas_config ADD COLUMN IF NOT EXISTS ramal_acesso VARCHAR(20);",
         "ALTER TABLE funcionarios ADD COLUMN IF NOT EXISTS ramal VARCHAR(20);",
         "ALTER TABLE telefonia_ramais ADD COLUMN IF NOT EXISTS allow_internal_calls BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE telefonia_config ADD COLUMN IF NOT EXISTS transfer_mode VARCHAR(30) NOT NULL DEFAULT 'ambos';",
+        "ALTER TABLE telefonia_config ADD COLUMN IF NOT EXISTS transfer_targets VARCHAR(30) NOT NULL DEFAULT 'ambos';",
+        "ALTER TABLE telefonia_config ADD COLUMN IF NOT EXISTS transfer_queue_announce_enabled BOOLEAN NOT NULL DEFAULT TRUE;",
     ]
     for stmt in statements:
         try:
@@ -447,6 +451,16 @@ def _seed_default_telephony():
                     ativa=True,
                 )
             )
+
+    if not TelefoniaConfig.query.filter_by(chave="default").first():
+        db.session.add(
+            TelefoniaConfig(
+                chave="default",
+                transfer_mode="ambos",
+                transfer_targets="ambos",
+                transfer_queue_announce_enabled=True,
+            )
+        )
 
     # Garante permissao de gestao de usuarios para Admin e Planejamento no backend
     for prof, perm, sub in (

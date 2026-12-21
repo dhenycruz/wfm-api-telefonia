@@ -234,5 +234,50 @@ class AmiSyncClient:
     def hangup(self, channel: str, cause: int = 16) -> Dict[str, Any]:
         return self.send_action("Hangup", {"Channel": channel, "Cause": cause})
 
+    def core_show_channels(self) -> List[Dict[str, str]]:
+        resp = self.send_action("CoreShowChannels", expect_event_list=True)
+        return list(resp.get("events") or [])
+
+    def blind_transfer(self, channel: str, context: str, exten: str) -> Dict[str, Any]:
+        return self.send_action(
+            "BlindTransfer",
+            {
+                "Channel": channel,
+                "Context": context,
+                "Exten": exten,
+            },
+        )
+
+    def redirect(self, channel: str, context: str, exten: str, priority: int = 1) -> Dict[str, Any]:
+        return self.send_action(
+            "Redirect",
+            {
+                "Channel": channel,
+                "Context": context,
+                "Exten": exten,
+                "Priority": priority,
+            },
+        )
+
+    def bridge(self, channel1: str, channel2: str, tone: str = "no") -> Dict[str, Any]:
+        return self.send_action(
+            "Bridge",
+            {
+                "Channel1": channel1,
+                "Channel2": channel2,
+                "Tone": tone,
+            },
+        )
+
+    def db_put(self, family: str, key: str, val: str) -> Dict[str, Any]:
+        return self.send_action(
+            "DBPut",
+            {
+                "Family": family,
+                "Key": key,
+                "Val": val,
+            },
+        )
+
     def command(self, cmd: str) -> Dict[str, Any]:
         return self.send_action("Command", {"Command": cmd})

@@ -136,6 +136,7 @@ def get_calls_report():
                     CallsReport.connectedlinenum.ilike(like),
                     CallsReport.connectedlinename.ilike(like),
                     CallsReport.queue.ilike(like),
+                    CallsReport.transferexten.ilike(like),
                     CallsReport.uniqueid.ilike(like),
                 )
             )
@@ -183,43 +184,6 @@ def get_calls_report():
 
         from sqlalchemy import case
         
-        # Definição de Coluna de Fim (End Time)
-        end_time_col = func.coalesce(
-            CallsReport.queuecallercompleteat,
-            CallsReport.queuecallerexitat,
-            CallsReport.queuecallerabandonat,
-            CallsReport.updatedat
-        )
-        duration_col = end_time_col - CallsReport.queuecallerjoinat
-        talk_duration_col = CallsReport.queuecallercompleteat - CallsReport.queuecallerleaveat
-        
-        # Query Única de Agregação (Mais performática)
-        # Calcula counts e somas condicionais
-        aggs = query.with_entities(
-            # Contagens Assigned
-            func.count(case((CallsReport.assigned == True, 1))).label('assigned_true'),
-            func.count(case((CallsReport.assigned == False, 1))).label('assigned_false'),
-            
-            # Contagens Transfer
-            func.count(case((CallsReport.transfer == True, 1))).label('transfer_true'),
-            func.count(case((CallsReport.transfer == False, 1))).label('transfer_false'),
-            
-            # Soma Durações e Counts para TMAs
-            # TMA Assigned True (Removido else_=0 para evitar erro de tipo Interval vs Integer)
-            func.sum(case((CallsReport.assigned == True, duration_col))).label('dur_assigned'),
-            func.count(case((CallsReport.assigned == True, 1))).label('count_assigned_calc'),
-            
-            # TMA Geral (Todos)
-            func.sum(duration_col).label('dur_geral'),
-            func.count(CallsReport.id_bd).label('count_geral'),
-            
-            # Total Tempo Falado (Assigned True) (Removido else_=0)
-            func.sum(case((CallsReport.assigned == True, talk_duration_col))).label('talk_assigned')
-        ).filter(
-            CallsReport.queuecallerjoinat != None # Necessário para calculo de duração
-        ).first()
-        
-        # Processando Resultados
         assigned_true = 0
         assigned_false = 0
         transfer_true = 0
@@ -227,29 +191,94 @@ def get_calls_report():
         tma_assigned_seconds = 0
         tma_geral_seconds = 0
         total_seconds_falado = 0
-        
-        if aggs:
-            assigned_true = aggs.assigned_true or 0
-            assigned_false = aggs.assigned_false or 0
-            transfer_true = aggs.transfer_true or 0
-            transfer_false = aggs.transfer_false or 0
-            
-            # Calculo TMA Assigned True
-            dur_assigned = aggs.dur_assigned
-            count_assigned = aggs.assigned_true or 0 # Usando o count direto
-            if dur_assigned and count_assigned > 0:
-                tma_assigned_seconds = dur_assigned.total_seconds() / count_assigned
-            
-            # Calculo TMA Geral
-            dur_geral = aggs.dur_geral
-            count_geral = aggs.count_geral or 0
-            if dur_geral and count_geral > 0:
-                tma_geral_seconds = dur_geral.total_seconds() / count_geral
-                
-            # Total Tempo Falado
-            talk_assigned = aggs.talk_assigned
-            if talk_assigned:
-                total_seconds_falado = talk_assigned.total_seconds()
+
+        if db.engine.dialect.name == 'sqlite':
+            agg_rows = query.filter(CallsReport.queuecallerjoinat != None).with_entities(
+                CallsReport.assigned,
+                CallsReport.transfer,
+                CallsReport.queuecallerjoinat,
+                CallsReport.queuecallerleaveat,
+                CallsReport.queuecallercompleteat,
+                CallsReport.queuecallerexitat,
+                CallsReport.queuecallerabandonat,
+                CallsReport.updatedat,
+            ).all()
+            dur_assigned_sec = 0.0
+            dur_geral_sec = 0.0
+            talk_sec = 0.0
+            count_geral = len(agg_rows)
+            for row in agg_rows:
+                if row.assigned:
+                    assigned_true += 1
+                else:
+                    assigned_false += 1
+                if row.transfer:
+                    transfer_true += 1
+                else:
+                    transfer_false += 1
+                end_dt = (
+                    row.queuecallercompleteat
+                    or row.queuecallerexitat
+                    or row.queuecallerabandonat
+                    or row.updatedat
+                )
+                if end_dt and row.queuecallerjoinat:
+                    delta_sec = max(0.0, (end_dt - row.queuecallerjoinat).total_seconds())
+                    dur_geral_sec += delta_sec
+                    if row.assigned:
+                        dur_assigned_sec += delta_sec
+                if row.assigned and row.queuecallercompleteat and row.queuecallerleaveat:
+                    talk_sec += max(0.0, (row.queuecallercompleteat - row.queuecallerleaveat).total_seconds())
+            if assigned_true > 0:
+                tma_assigned_seconds = dur_assigned_sec / assigned_true
+            if count_geral > 0:
+                tma_geral_seconds = dur_geral_sec / count_geral
+            total_seconds_falado = talk_sec
+        else:
+            # Definição de Coluna de Fim (End Time)
+            end_time_col = func.coalesce(
+                CallsReport.queuecallercompleteat,
+                CallsReport.queuecallerexitat,
+                CallsReport.queuecallerabandonat,
+                CallsReport.updatedat
+            )
+            duration_col = end_time_col - CallsReport.queuecallerjoinat
+            talk_duration_col = CallsReport.queuecallercompleteat - CallsReport.queuecallerleaveat
+
+            # Query Única de Agregação (Mais performática)
+            aggs = query.with_entities(
+                func.count(case((CallsReport.assigned == True, 1))).label('assigned_true'),
+                func.count(case((CallsReport.assigned == False, 1))).label('assigned_false'),
+                func.count(case((CallsReport.transfer == True, 1))).label('transfer_true'),
+                func.count(case((CallsReport.transfer == False, 1))).label('transfer_false'),
+                func.sum(case((CallsReport.assigned == True, duration_col))).label('dur_assigned'),
+                func.count(case((CallsReport.assigned == True, 1))).label('count_assigned_calc'),
+                func.sum(duration_col).label('dur_geral'),
+                func.count(CallsReport.id_bd).label('count_geral'),
+                func.sum(case((CallsReport.assigned == True, talk_duration_col))).label('talk_assigned')
+            ).filter(
+                CallsReport.queuecallerjoinat != None
+            ).first()
+
+            if aggs:
+                assigned_true = aggs.assigned_true or 0
+                assigned_false = aggs.assigned_false or 0
+                transfer_true = aggs.transfer_true or 0
+                transfer_false = aggs.transfer_false or 0
+
+                dur_assigned = aggs.dur_assigned
+                count_assigned = aggs.assigned_true or 0
+                if dur_assigned and count_assigned > 0:
+                    tma_assigned_seconds = dur_assigned.total_seconds() / count_assigned
+
+                dur_geral = aggs.dur_geral
+                count_geral = aggs.count_geral or 0
+                if dur_geral and count_geral > 0:
+                    tma_geral_seconds = dur_geral.total_seconds() / count_geral
+
+                talk_assigned = aggs.talk_assigned
+                if talk_assigned:
+                    total_seconds_falado = talk_assigned.total_seconds()
 
         # Formatando
         tma_assigned_str = format_seconds(tma_assigned_seconds)
@@ -292,7 +321,9 @@ def get_calls_report():
             
             # --- TRATAMENTO DE DADOS ---
             status_chamada = "Desconhecido"
-            if call.queuecallercomplete:
+            if call.transfer:
+                status_chamada = "Transferida"
+            elif call.queuecallercomplete:
                 status_chamada = "Atendida"
             elif call.type == "internal":
                 if call.disposition == "BUSY":
@@ -306,8 +337,6 @@ def get_calls_report():
                   not call.queuecallercomplete and 
                   not call.transfer):
                 status_chamada = "Abandonada"
-            elif call.transfer:
-                status_chamada = "Transferida"
             elif call.queuecallerexit and not call.queuecallercomplete:
                 status_chamada = "Não Atendida / Saiu da Fila"
 

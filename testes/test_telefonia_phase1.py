@@ -1595,6 +1595,384 @@ class TestTelephonyPhase1(unittest.TestCase):
         )
         self.assertEqual(resp_bind_rh.status_code, 400)
 
+    def test_transfer_config_admin_policy_and_operator_targets_filtering(self):
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_h = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        resp_ana = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        self.assertEqual(resp_ana.status_code, 200)
+        ana_h = {"Authorization": f"Bearer {resp_ana.get_json()['token']}"}
+
+        # 1. Padrao inicial inclui ambas opcoes e estacao devolve transfer_config
+        resp_cfg = self.client.get("/api/telefonia/config", headers=ana_h)
+        self.assertEqual(resp_cfg.status_code, 200)
+        cfg_body = resp_cfg.get_json()
+        self.assertEqual(cfg_body["transfer_mode"], "ambos")
+        self.assertEqual(cfg_body["transfer_targets"], "ambos")
+        self.assertTrue(cfg_body["transfer_queue_announce_enabled"])
+
+        resp_station = self.client.get("/api/telefonia/estacao", headers=ana_h)
+        self.assertEqual(resp_station.status_code, 200)
+        self.assertEqual(resp_station.get_json()["transfer_config"]["transfer_mode"], "ambos")
+
+        # Operador nao pode alterar politica
+        resp_op_forbidden = self.client.put(
+            "/api/telefonia/config",
+            headers=ana_h,
+            json={"transfer_mode": "cega"},
+        )
+        self.assertEqual(resp_op_forbidden.status_code, 403)
+
+        # 2. Admin restringe para SOMENTE Transferencia Cega e SOMENTE Filas
+        resp_upd = self.client.put(
+            "/api/telefonia/config",
+            headers=admin_h,
+            json={
+                "transfer_mode": "cega",
+                "transfer_targets": "filas",
+                "transfer_queue_announce_enabled": True,
+            },
+        )
+        self.assertEqual(resp_upd.status_code, 200)
+        self.assertEqual(resp_upd.get_json()["transfer_mode"], "cega")
+        self.assertEqual(resp_upd.get_json()["transfer_targets"], "filas")
+
+        resp_dest = self.client.get("/api/telefonia/transferir/destinos", headers=ana_h)
+        self.assertEqual(resp_dest.status_code, 200)
+        dest_data = resp_dest.get_json()
+        self.assertTrue(any(f["codigo"] == "suporte_n2" for f in dest_data["filas"]))
+        self.assertEqual(dest_data["ramais"], [])
+
+        # Consulta assistida deve ser bloqueada no modo 'cega'
+        resp_consult_blocked = self.client.post(
+            "/api/telefonia/operador/transferir/consulta",
+            headers=ana_h,
+            json={"destino": "suporte_n2"},
+        )
+        self.assertEqual(resp_consult_blocked.status_code, 403)
+
+        # Transferencia cega para ramal deve ser bloqueada em 'filas'
+        resp_ext_blocked = self.client.post(
+            "/api/telefonia/operador/transferir",
+            headers=ana_h,
+            json={"destino": "1004"},
+        )
+        self.assertEqual(resp_ext_blocked.status_code, 403)
+
+        # Transferencia cega para fila suporte_n2 aciona AMI BlindTransfer no contexto from-transfer
+        fake_ami = MagicMock()
+        fake_ami.__enter__.return_value = fake_ami
+        fake_ami.core_show_channels.return_value = [
+            {
+                "Channel": "PJSIP/1001-00000001",
+                "Uniqueid": "17348.2",
+                "BridgeId": "br-100",
+                "ChannelStateDesc": "Up",
+            },
+            {
+                "Channel": "PJSIP/1002-00000000",
+                "Uniqueid": "17348.1",
+                "BridgeId": "br-100",
+                "ChannelStateDesc": "Up",
+            },
+        ]
+        fake_ami.blind_transfer.return_value = {"Response": "Success", "Message": "BlindTransfer queued"}
+        with patch("routes.telefonia_routes.open_ami_client", return_value=fake_ami):
+            resp_blind_ok = self.client.post(
+                "/api/telefonia/operador/transferir",
+                headers=ana_h,
+                json={"destino": "suporte_n2"},
+            )
+        self.assertEqual(resp_blind_ok.status_code, 200)
+        fake_ami.blind_transfer.assert_called_once_with(
+            channel="PJSIP/1001-00000001",
+            context="from-transfer",
+            exten="6002",
+        )
+
+        # 3. Admin troca para SOMENTE Assistida e SOMENTE Ramais
+        resp_upd2 = self.client.put(
+            "/api/telefonia/config",
+            headers=admin_h,
+            json={"transfer_mode": "assistida", "transfer_targets": "ramais"},
+        )
+        self.assertEqual(resp_upd2.status_code, 200)
+
+        resp_dest2 = self.client.get("/api/telefonia/transferir/destinos", headers=ana_h)
+        dest2 = resp_dest2.get_json()
+        self.assertEqual(dest2["filas"], [])
+        self.assertTrue(any(r["ramal"] == "1004" for r in dest2["ramais"]))
+        self.assertFalse(any(r["ramal"] == "1001" for r in dest2["ramais"]))
+
+        # Cega bloqueada no modo 'assistida'
+        self.assertEqual(
+            self.client.post(
+                "/api/telefonia/operador/transferir",
+                headers=ana_h,
+                json={"destino": "1004"},
+            ).status_code,
+            403,
+        )
+
+        # Consulta assistida para ramal 1004 grava token AstDB e retorna *91004
+        consult_ami = MagicMock()
+        consult_ami.__enter__.return_value = consult_ami
+        consult_ami.core_show_channels.return_value = [
+            {
+                "Channel": "PJSIP/1001-00000001",
+                "Uniqueid": "17348.2",
+                "BridgeId": "br-100",
+                "ChannelStateDesc": "Up",
+            }
+        ]
+        consult_ami.db_put.return_value = {"Response": "Success"}
+        with patch("routes.telefonia_routes.open_ami_client", return_value=consult_ami):
+            resp_consult_ok = self.client.post(
+                "/api/telefonia/operador/transferir/consulta",
+                headers=ana_h,
+                json={"destino": "1004"},
+            )
+        self.assertEqual(resp_consult_ok.status_code, 200)
+        consult_body = resp_consult_ok.get_json()
+        self.assertEqual(consult_body["dial_target"], "*91004")
+        consult_ami.db_put.assert_called_once()
+        self.assertEqual(consult_ami.db_put.call_args.kwargs["family"], "transfer_auth")
+        self.assertEqual(consult_ami.db_put.call_args.kwargs["key"], "1001_1004")
+
+        # 4. Admin desativa transferencias
+        self.assertEqual(
+            self.client.put(
+                "/api/telefonia/config",
+                headers=admin_h,
+                json={"transfer_mode": "desativado"},
+            ).status_code,
+            200,
+        )
+        resp_dest3 = self.client.get("/api/telefonia/transferir/destinos", headers=ana_h).get_json()
+        self.assertEqual(resp_dest3["filas"], [])
+        self.assertEqual(resp_dest3["ramais"], [])
+        self.assertEqual(
+            self.client.post(
+                "/api/telefonia/operador/transferir/consulta",
+                headers=ana_h,
+                json={"destino": "1004"},
+            ).status_code,
+            403,
+        )
+
+    def test_sync_asterisk_generates_transfer_contexts_and_queue_announce_configs(self):
+        import tempfile
+        from services.telephony_service import (
+            sync_asterisk_custom_configs,
+            update_telephony_transfer_config,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            custom_path = Path(tmp_dir)
+            sounds_dir = custom_path / "sounds"
+            sounds_dir.mkdir(parents=True, exist_ok=True)
+            # Cria WAVs ficticios > 44 bytes para validar inclusao no dialplan e periodic-announce
+            (sounds_dir / "fila_atendimento_n1.wav").write_bytes(b"RIFF" + (b"\x00" * 120))
+            (sounds_dir / "fila_suporte_n2.wav").write_bytes(b"RIFF" + (b"\x00" * 120))
+
+            old_env = os.environ.get("ASTERISK_CUSTOM_DIR")
+            os.environ["ASTERISK_CUSTOM_DIR"] = str(custom_path)
+            try:
+                with (
+                    patch("services.telephony_service._sync_queue_announce_audios_best_effort"),
+                    patch("services.telephony_service._sync_ura_auto_audio_best_effort"),
+                ):
+                    sync_asterisk_custom_configs(reload_ami=False)
+                    ext_txt = (custom_path / "extensions_custom.conf").read_text(encoding="utf-8")
+                    q_txt = (custom_path / "queues_custom.conf").read_text(encoding="utf-8")
+
+                    self.assertIn("[from-transfer]", ext_txt)
+                    self.assertIn("[from-transfer-consult]", ext_txt)
+                    self.assertIn("[queues-custom]", ext_txt)
+                    self.assertIn("exten => _*9X.", ext_txt)
+                    self.assertIn("Playback(/etc/asterisk/custom/sounds/fila_suporte_n2)", ext_txt)
+                    self.assertIn("Queue(suporte_n2,t,,,300)", ext_txt)
+                    self.assertIn("periodic-announce = /etc/asterisk/custom/sounds/fila_suporte_n2", q_txt)
+
+                    update_telephony_transfer_config(
+                        transfer_queue_announce_enabled=False,
+                        reload_ami=False,
+                    )
+                    ext_txt_off = (custom_path / "extensions_custom.conf").read_text(encoding="utf-8")
+                    q_txt_off = (custom_path / "queues_custom.conf").read_text(encoding="utf-8")
+                    self.assertNotIn("Playback(/etc/asterisk/custom/sounds/fila_suporte_n2)", ext_txt_off)
+                    self.assertNotIn("periodic-announce = /etc/asterisk/custom/sounds/fila_suporte_n2", q_txt_off)
+            finally:
+                if old_env is None:
+                    os.environ.pop("ASTERISK_CUSTOM_DIR", None)
+                else:
+                    os.environ["ASTERISK_CUSTOM_DIR"] = old_env
+
+    def test_ami_blind_and_attended_transfer_preserve_legs_and_report_status(self):
+        # 1. Chamador entra em atendimento_n1 -> Ana (1001) atende -> BlindTransfer p/ 6002 (suporte_n2)
+        self.processor.process_event({
+            "Event": "QueueCallerJoin",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "17348.10",
+            "Linkedid": "17348.10",
+            "CallerIDNum": "11999990001",
+            "CallerIDName": "Cliente Teste",
+            "Channel": "PJSIP/1002-00000010",
+            "Context": "ura-custom",
+            "Exten": "1",
+            "Position": "1",
+            "Count": "1",
+        })
+        self.processor.process_event({
+            "Event": "AgentConnect",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "MemberName": "Ana Paula Costa",
+            "Uniqueid": "17348.10",
+            "Linkedid": "17348.10",
+            "HoldTime": "4",
+        })
+        self.processor.process_event({
+            "Event": "BlindTransfer",
+            "Result": "Success",
+            "TransfererChannel": "PJSIP/1001-00000011",
+            "TransfererUniqueid": "17348.11",
+            "TransfererLinkedid": "17348.10",
+            "TransfererCallerIDNum": "1001",
+            "TransfereeChannel": "PJSIP/1002-00000010",
+            "TransfereeUniqueid": "17348.10",
+            "TransfereeLinkedid": "17348.10",
+            "Extension": "6002",
+            "Context": "from-transfer",
+        })
+        self.processor.process_event({
+            "Event": "AgentComplete",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Uniqueid": "17348.10",
+            "Reason": "transfer",
+            "HoldTime": "4",
+            "TalkTime": "18",
+        })
+
+        # 2. Chamador entra na fila destino suporte_n2 com mesmo Uniqueid; consulta assistida NAO polui fila
+        self.processor.process_event({
+            "Event": "QueueCallerJoin",
+            "Queue": "suporte_n2",
+            "Uniqueid": "17348.99",
+            "Linkedid": "17348.99",
+            "CallerIDNum": "1001",
+            "Context": "from-transfer-consult",
+            "Exten": "6002",
+        })
+        self.assertIsNone(CallsReport.query.filter_by(uniqueid="17348.99").first())
+
+        self.processor.process_event({
+            "Event": "QueueCallerJoin",
+            "Queue": "suporte_n2",
+            "Uniqueid": "17348.10",
+            "Linkedid": "17348.10",
+            "CallerIDNum": "11999990001",
+            "CallerIDName": "Cliente Teste",
+            "Channel": "PJSIP/1002-00000010",
+            "Context": "from-transfer",
+            "Exten": "6002",
+            "Position": "1",
+            "Count": "1",
+        })
+        self.processor.process_event({
+            "Event": "AgentConnect",
+            "Queue": "suporte_n2",
+            "Interface": "PJSIP/1004",
+            "MemberName": "Diego Ferreira Alves",
+            "Uniqueid": "17348.10",
+            "Linkedid": "17348.10",
+            "HoldTime": "6",
+        })
+        self.processor.process_event({
+            "Event": "AgentComplete",
+            "Queue": "suporte_n2",
+            "Interface": "PJSIP/1004",
+            "Uniqueid": "17348.10",
+            "Reason": "caller",
+            "HoldTime": "6",
+            "TalkTime": "42",
+        })
+
+        leg1 = CallsReport.query.filter_by(uniqueid="17348.10").first()
+        leg2 = CallsReport.query.filter_by(uniqueid="17348.10:t2").first()
+        self.assertIsNotNone(leg1)
+        self.assertIsNotNone(leg2)
+        self.assertEqual(leg1.queue, "atendimento_n1")
+        self.assertTrue(leg1.transfer)
+        self.assertEqual(leg1.transfertype, "BLIND")
+        self.assertEqual(leg1.transferexten, "suporte_n2")
+        self.assertEqual(leg1.connectedlinenum, "1001")
+
+        self.assertEqual(leg2.queue, "suporte_n2")
+        self.assertEqual(leg2.connectedlinenum, "1004")
+        self.assertTrue(leg2.queuecallercomplete)
+        self.assertFalse(bool(leg2.transfer))
+
+        # 3. Relatorio /api/calls_report exibe 'Transferida' + destino para Perna 1 e 'Atendida' para Perna 2
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        admin_h = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+        resp_rep = self.client.get("/api/calls_report?busca=11999990001", headers=admin_h)
+        self.assertEqual(resp_rep.status_code, 200)
+        rows = resp_rep.get_json()["data"]
+        row_leg1 = next(r for r in rows if r["uniqueid"] == "17348.10")
+        row_leg2 = next(r for r in rows if r["uniqueid"] == "17348.10:t2")
+        self.assertEqual(row_leg1["status_calculado"], "Transferida")
+        self.assertEqual(row_leg1["fila_destino_transferencia"], "suporte_n2")
+        self.assertEqual(row_leg2["status_calculado"], "Atendida")
+
+        # 4. AttendedTransfer para ramal 1004 registra transfertype='ATTENDED' e transferexten='1004'
+        self.processor.process_event({
+            "Event": "QueueCallerJoin",
+            "Queue": "atendimento_n1",
+            "Uniqueid": "17348.50",
+            "Linkedid": "17348.50",
+            "CallerIDNum": "11999990002",
+            "Context": "ura-custom",
+            "Exten": "1",
+        })
+        self.processor.process_event({
+            "Event": "AgentConnect",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "Uniqueid": "17348.50",
+            "Linkedid": "17348.50",
+            "HoldTime": "2",
+        })
+        self.processor.process_event({
+            "Event": "AttendedTransfer",
+            "Result": "Success",
+            "TransfereeUniqueid": "17348.50",
+            "TransfereeLinkedid": "17348.50",
+            "OrigTransfererChannel": "PJSIP/1001-00000051",
+            "OrigTransfererUniqueid": "17348.51",
+            "OrigTransfererCallerIDNum": "1001",
+            "SecondTransfererUniqueid": "17348.52",
+            "SecondTransfererExten": "*91004",
+            "TransferTargetChannel": "PJSIP/1004-00000053",
+            "TransferTargetUniqueid": "17348.53",
+            "TransferTargetCallerIDNum": "1004",
+        })
+        att_row = CallsReport.query.filter_by(uniqueid="17348.50").first()
+        self.assertTrue(att_row.transfer)
+        self.assertEqual(att_row.transfertype, "ATTENDED")
+        self.assertEqual(att_row.transferexten, "1004")
+
 
 if __name__ == "__main__":
     unittest.main()
