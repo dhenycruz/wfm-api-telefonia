@@ -1456,6 +1456,7 @@ class TelefoniaFilasConfig(BaseModel):
     strategy = db.Column(db.String(50), default='rrmemory')
     timeout = db.Column(db.Integer, default=20)
     service_level_seconds = db.Column(db.Integer, default=20)
+    max_wait_seconds = db.Column(db.Integer, default=300)
     canal = db.Column(db.String(30), default='voz')
     ativo = db.Column(db.Boolean, default=True, nullable=False)
     criado_em = db.Column(db.DateTime(timezone=True), server_default=func.now())
@@ -1472,6 +1473,7 @@ class TelefoniaFilasConfig(BaseModel):
             "strategy": self.strategy,
             "timeout": self.timeout,
             "service_level_seconds": self.service_level_seconds,
+            "max_wait_seconds": 300 if self.max_wait_seconds is None else int(self.max_wait_seconds),
             "canal": self.canal,
             "ativo": self.ativo,
             "criado_em": self.criado_em.isoformat() if self.criado_em else None,

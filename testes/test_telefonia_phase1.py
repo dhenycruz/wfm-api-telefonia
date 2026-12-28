@@ -2061,6 +2061,66 @@ class TestTelephonyPhase1(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status_calculado"], "Atendida")
 
+    def test_queue_max_wait_seconds_validation_and_dialplan_generation(self):
+        import tempfile
+
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        admin_headers = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+
+        with tempfile.TemporaryDirectory() as custom_dir, patch.dict(
+            os.environ, {"ASTERISK_CUSTOM_DIR": custom_dir}
+        ), patch("services.telephony_service._sync_ura_auto_audio_best_effort"), patch(
+            "services.telephony_service._sync_queue_announce_audios_best_effort"
+        ):
+            # Valores invalidos (entre 1 e 14 ou negativos ou > 3600) devem retornar 400
+            for bad_val in (-5, 5, 14, 3601, True, "abc"):
+                r_bad = self.client.post(
+                    "/api/telefonia/filas",
+                    headers=admin_headers,
+                    json={"codigo": "fila_bad", "nome_exibicao": "Fila Bad", "max_wait_seconds": bad_val},
+                )
+                self.assertEqual(r_bad.status_code, 400)
+
+            # Criacao com tempo finito de 90s reflete no banco, /telefonia/filas e extensions_custom.conf
+            r_finite = self.client.post(
+                "/api/telefonia/filas",
+                headers=admin_headers,
+                json={
+                    "codigo": "ouvidoria_vip",
+                    "nome_exibicao": "Ouvidoria VIP",
+                    "max_wait_seconds": 90,
+                },
+            )
+            self.assertEqual(r_finite.status_code, 201)
+            created = r_finite.get_json()
+            self.assertEqual(created["max_wait_seconds"], 90)
+            ext_txt = Path(custom_dir, "extensions_custom.conf").read_text(encoding="utf-8")
+            self.assertIn("Queue(ouvidoria_vip,t,,,90)", ext_txt)
+            self.assertIn("ura_fila_lotada", ext_txt)
+
+            # Atualizacao para 0 = sem limite remove o argumento timeout de Queue(ouvidoria_vip,t)
+            r_inf = self.client.put(
+                f"/api/telefonia/filas/{created['id']}",
+                headers=admin_headers,
+                json={"max_wait_seconds": 0},
+            )
+            self.assertEqual(r_inf.status_code, 200)
+            self.assertEqual(r_inf.get_json()["max_wait_seconds"], 0)
+            ext_inf = Path(custom_dir, "extensions_custom.conf").read_text(encoding="utf-8")
+            self.assertIn("Queue(ouvidoria_vip,t)\n", ext_inf)
+            self.assertNotIn("Queue(ouvidoria_vip,t,,,0)", ext_inf)
+
+            # GET /api/telefonia/filas preserva 0 sem fazer fallback para 300
+            r_list = self.client.get("/api/telefonia/filas", headers=admin_headers)
+            self.assertEqual(r_list.status_code, 200)
+            vip_row = next((q for q in r_list.get_json() if q["codigo"] == "ouvidoria_vip"), None)
+            self.assertIsNotNone(vip_row)
+            self.assertEqual(vip_row["max_wait_seconds"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

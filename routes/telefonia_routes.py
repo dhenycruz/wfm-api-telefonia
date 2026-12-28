@@ -48,6 +48,7 @@ from services.telephony_service import (
     get_ura_sounds_status,
     is_ramal_webrtc_registered,
     is_supervisor_queue_hold_active,
+    normalize_queue_max_wait_seconds,
     open_ami_client,
     parse_queue_codes,
     resolve_default_active_queue_csv,
@@ -175,6 +176,10 @@ def cadastrar_fila_telefonia():
         return jsonify({"erro": f"Fila '{codigo}' já existe."}), 409
 
     ramal_acesso = str(data.get("ramal_acesso") or "").strip() or get_next_queue_extension()
+    try:
+        max_wait_seconds = normalize_queue_max_wait_seconds(data.get("max_wait_seconds"))
+    except ValueError as exc:
+        return jsonify({"erro": str(exc)}), 400
 
     cfg = TelefoniaFilasConfig(
         codigo=codigo,
@@ -185,6 +190,7 @@ def cadastrar_fila_telefonia():
         strategy=data.get("strategy") or "rrmemory",
         timeout=int(data.get("timeout") or 20),
         service_level_seconds=int(data.get("service_level_seconds") or 20),
+        max_wait_seconds=max_wait_seconds,
         canal=data.get("canal") or "voz",
         ativo=bool(data.get("ativo", True)),
     )
@@ -241,6 +247,11 @@ def atualizar_fila_telefonia(fila_id: int):
         cfg.timeout = int(data["timeout"])
     if "service_level_seconds" in data and data["service_level_seconds"] is not None:
         cfg.service_level_seconds = int(data["service_level_seconds"])
+    if "max_wait_seconds" in data:
+        try:
+            cfg.max_wait_seconds = normalize_queue_max_wait_seconds(data.get("max_wait_seconds"))
+        except ValueError as exc:
+            return jsonify({"erro": str(exc)}), 400
     was_active = bool(cfg.ativo)
     if "ativo" in data:
         cfg.ativo = bool(data["ativo"])

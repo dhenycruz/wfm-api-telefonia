@@ -384,6 +384,7 @@ def get_live_queues(servidor: Optional[str] = None, include_inactive: bool = Fal
             item["strategy"] = cfg.strategy
             item["timeout"] = cfg.timeout
             item["service_level_seconds"] = cfg.service_level_seconds
+            item["max_wait_seconds"] = resolve_queue_max_wait_seconds(cfg)
             item["ativo"] = cfg.ativo
             seen_codes.add(cfg.codigo)
         merged.append(item)
@@ -404,6 +405,7 @@ def get_live_queues(servidor: Optional[str] = None, include_inactive: bool = Fal
             "strategy": cfg.strategy,
             "timeout": cfg.timeout,
             "service_level_seconds": cfg.service_level_seconds,
+            "max_wait_seconds": resolve_queue_max_wait_seconds(cfg),
             "ativo": cfg.ativo,
             "loggedIn": 0,
             "available": 0,
@@ -789,6 +791,9 @@ def check_system_health() -> Dict[str, Any]:
 BUILTIN_QUEUES = {"atendimento_n1", "suporte_n2", "retencao", "comercial"}
 BUILTIN_RAMAIS = {"1001", "1002", "1003", "1004"}
 TELEPHONY_VOICE_CHANNELS = {"", "voz", "telefonia", "voice", "receptivo", "ativo"}
+DEFAULT_QUEUE_MAX_WAIT_SECONDS = 300
+MIN_QUEUE_MAX_WAIT_SECONDS = 15
+MAX_QUEUE_MAX_WAIT_SECONDS = 3600
 
 DEFAULT_URA_INTRO_TEXT = (
     "Olá! Você está no canal de atendimento da Avlis Tech. "
@@ -802,6 +807,66 @@ DEFAULT_URA_INTRO_TEXT = (
 DEFAULT_URA_INVALID_TEXT = (
     "Opção inválida. Por favor, escolha uma das opções informadas no menu e tente novamente."
 )
+
+DEFAULT_URA_QUEUE_OVERFLOW_TEXT = (
+    "No momento todos os nossos atendentes estão ocupados. Por favor, tente novamente mais tarde."
+)
+
+
+def normalize_queue_max_wait_seconds(value: Any, *, default: int = DEFAULT_QUEUE_MAX_WAIT_SECONDS) -> int:
+    """Valida tempo máximo de espera em fila: 0 (sem limite) ou entre 15 e 3600 segundos."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, bool):
+        raise ValueError(
+            f"Tempo máximo de espera deve ser 0 (sem limite) ou entre "
+            f"{MIN_QUEUE_MAX_WAIT_SECONDS} e {MAX_QUEUE_MAX_WAIT_SECONDS} segundos."
+        )
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Tempo máximo de espera deve ser um número inteiro de segundos.") from exc
+    if parsed == 0:
+        return 0
+    if parsed < MIN_QUEUE_MAX_WAIT_SECONDS or parsed > MAX_QUEUE_MAX_WAIT_SECONDS:
+        raise ValueError(
+            f"Tempo máximo de espera deve ser 0 (sem limite) ou entre "
+            f"{MIN_QUEUE_MAX_WAIT_SECONDS} e {MAX_QUEUE_MAX_WAIT_SECONDS} segundos."
+        )
+    return parsed
+
+
+def resolve_queue_max_wait_seconds(row_or_value: Any) -> int:
+    """Retorna o tempo máximo de espera configurado preservando 0 (sem limite)."""
+    raw = getattr(row_or_value, "max_wait_seconds", row_or_value)
+    if raw is None:
+        return DEFAULT_QUEUE_MAX_WAIT_SECONDS
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_QUEUE_MAX_WAIT_SECONDS
+    if parsed <= 0:
+        return 0
+    return min(MAX_QUEUE_MAX_WAIT_SECONDS, parsed)
+
+
+def _build_queue_execution_lines(
+    queue_code: str,
+    max_wait_seconds: int,
+    step_label: str = "",
+) -> List[str]:
+    """Gera linhas Queue() do dialplan respeitando tempo máximo de espera por fila."""
+    prefix = f"({step_label})," if step_label else ","
+    if max_wait_seconds > 0:
+        overflow_base = "/etc/asterisk/custom/sounds/ura_fila_lotada"
+        return [
+            f" same => n{prefix}Queue({queue_code},t,,,{max_wait_seconds})",
+            (
+                ' same => n,ExecIf($["${QUEUESTATUS}" = "TIMEOUT"]?'
+                f"Playback(${{IF($[${{STAT(e,{overflow_base}.wav)}} = 1]?{overflow_base}:vm-goodbye)}}))"
+            ),
+        ]
+    return [f" same => n{prefix}Queue({queue_code},t)"]
 
 
 def _clean_queue_name_for_speech(name: str) -> str:
@@ -834,6 +899,7 @@ def get_active_ura_queues(limit: int = 9) -> List[Dict[str, Any]]:
                 "nome_exibicao": row.nome_exibicao,
                 "asterisk_queue": row.asterisk_queue,
                 "ramal_acesso": row.ramal_acesso,
+                "max_wait_seconds": resolve_queue_max_wait_seconds(row),
                 "canal": row.canal or "voz",
             }
         )
@@ -967,6 +1033,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                 ext_pattern: str,
                 queue_code: str,
                 label_prefix: str,
+                max_wait_seconds: int = DEFAULT_QUEUE_MAX_WAIT_SECONDS,
             ) -> None:
                 announce_base = f"/etc/asterisk/custom/sounds/fila_{queue_code}"
                 skip_lbl = f"skip_rec_{queue_code}_{ext_pattern}"
@@ -987,22 +1054,35 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                         [
                             f" same => n({skip_lbl}),GotoIf($[${{STAT(e,{announce_base}.wav)}} = 1]?{play_lbl}:{enter_lbl})",
                             f" same => n({play_lbl}),Playback({announce_base})",
-                            f" same => n({enter_lbl}),Queue({queue_code},t,,,300)",
+                            *_build_queue_execution_lines(queue_code, max_wait_seconds, step_label=enter_lbl),
                         ]
                     )
                 else:
-                    buf.append(f" same => n({skip_lbl}),Queue({queue_code},t,,,300)")
+                    buf.extend(_build_queue_execution_lines(queue_code, max_wait_seconds, step_label=skip_lbl))
                 buf.extend([" same => n,Hangup()", ""])
 
             extens_lines.append("[queues-custom]")
             for q in voice_queues:
                 if q.ramal_acesso:
-                    _append_queue_entry_block(extens_lines, str(q.ramal_acesso), q.asterisk_queue, "Entrada fila")
+                    _append_queue_entry_block(
+                        extens_lines,
+                        str(q.ramal_acesso),
+                        q.asterisk_queue,
+                        "Entrada fila",
+                        resolve_queue_max_wait_seconds(q),
+                    )
 
             extens_lines.append("[from-transfer]")
             for q in voice_queues:
+                q_wait = resolve_queue_max_wait_seconds(q)
                 if q.ramal_acesso:
-                    _append_queue_entry_block(extens_lines, str(q.ramal_acesso), q.asterisk_queue, "Transferencia para fila")
+                    _append_queue_entry_block(
+                        extens_lines,
+                        str(q.ramal_acesso),
+                        q.asterisk_queue,
+                        "Transferencia para fila",
+                        q_wait,
+                    )
                 if q.asterisk_queue and q.asterisk_queue != q.ramal_acesso:
                     if q.ramal_acesso:
                         extens_lines.extend(
@@ -1012,7 +1092,13 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                             ]
                         )
                     else:
-                        _append_queue_entry_block(extens_lines, q.asterisk_queue, q.asterisk_queue, "Transferencia para fila")
+                        _append_queue_entry_block(
+                            extens_lines,
+                            q.asterisk_queue,
+                            q.asterisk_queue,
+                            "Transferencia para fila",
+                            q_wait,
+                        )
 
             extens_lines.extend(
                 [
@@ -1085,6 +1171,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
             for q_item in ura_menu_queues:
                 digit = q_item["digit"]
                 q_name = q_item["asterisk_queue"]
+                q_wait = resolve_queue_max_wait_seconds(q_item.get("max_wait_seconds"))
                 confirm_base = f"/etc/asterisk/custom/sounds/ura_confirm_{digit}"
                 extens_lines.extend(
                     [
@@ -1092,7 +1179,7 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
                         f" same => n,Playback(${{IF($[${{STAT(e,{confirm_base}.wav)}} = 1]?{confirm_base}:beep)}})",
                         " same => n,Set(__AV_REC_STARTED=1)",
                         " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)",
-                        f" same => n,Queue({q_name},t,,,300)",
+                        *_build_queue_execution_lines(q_name, q_wait),
                         " same => n,Hangup()",
                         "",
                     ]
@@ -1100,13 +1187,14 @@ def sync_asterisk_custom_configs(reload_ami: bool = True) -> Dict[str, Any]:
             if ura_menu_queues:
                 first_q = ura_menu_queues[0]
                 first_confirm = f"/etc/asterisk/custom/sounds/ura_confirm_{first_q['digit']}"
+                first_wait = resolve_queue_max_wait_seconds(first_q.get("max_wait_seconds"))
                 extens_lines.extend(
                     [
                         f"exten => t,1,NoOp(URA Timeout -> Primeira fila ativa {first_q['asterisk_queue']})",
                         f" same => n,Playback(${{IF($[${{STAT(e,{first_confirm}.wav)}} = 1]?{first_confirm}:beep)}})",
                         " same => n,Set(__AV_REC_STARTED=1)",
                         " same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)",
-                        f" same => n,Queue({first_q['asterisk_queue']},t,,,300)",
+                        *_build_queue_execution_lines(first_q["asterisk_queue"], first_wait),
                         " same => n,Hangup()",
                         "",
                     ]
@@ -1527,6 +1615,7 @@ def generate_ura_auto_audio(
         pass
 
     _sync_queue_announce_audios_best_effort(custom_dir, get_active_ura_queues(limit=50), voice=chosen_voice)
+    _ensure_queue_overflow_audio_best_effort(custom_dir=custom_dir, voice=chosen_voice)
 
     sig = _compute_ura_signature(chosen_intro, chosen_voice, use_music, queues, moh_wav)
     new_cfg = {
@@ -1546,10 +1635,39 @@ def generate_ura_auto_audio(
     }
 
 
+def _ensure_queue_overflow_audio_best_effort(
+    custom_dir: Optional[Path] = None,
+    voice: Optional[str] = None,
+) -> None:
+    try:
+        from services.tts_service import ALLOWED_TTS_VOICES, DEFAULT_TTS_VOICE, synthesize_speech_wav
+
+        sounds_dir = _ura_custom_sounds_dir(custom_dir)
+        sounds_dir.mkdir(parents=True, exist_ok=True)
+        overflow_path = sounds_dir / "ura_fila_lotada.wav"
+        if overflow_path.is_file() and overflow_path.stat().st_size > 44:
+            return
+        cfg = _load_ura_config(custom_dir)
+        chosen_voice = (
+            voice
+            if voice in ALLOWED_TTS_VOICES
+            else (cfg.get("voice") if cfg.get("voice") in ALLOWED_TTS_VOICES else DEFAULT_TTS_VOICE)
+        )
+        synthesize_speech_wav(
+            text=DEFAULT_URA_QUEUE_OVERFLOW_TEXT,
+            target_wav=overflow_path,
+            voice=chosen_voice,
+            background_music_wav=None,
+        )
+    except Exception as exc:
+        print(f"[URA-TTS] Aviso ao gerar audio fila lotada: {exc}", flush=True)
+
+
 def _sync_ura_auto_audio_best_effort(custom_dir: Path, queues: List[Dict[str, Any]]) -> None:
     try:
         from services.tts_service import DEFAULT_TTS_VOICE
 
+        _ensure_queue_overflow_audio_best_effort(custom_dir=custom_dir)
         cfg = _load_ura_config(custom_dir)
         if cfg.get("mode") == "custom":
             return
