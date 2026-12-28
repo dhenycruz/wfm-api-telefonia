@@ -73,6 +73,16 @@ def _find_recording_file(uniqueid: str | None, linkedid: str | None = None) -> P
                 continue
     return None
 
+def _format_hangup_by_label(hangup_by):
+    mapping = {
+        'agent': 'Atendente',
+        'caller': 'Demandante',
+        'transfer': 'Transferência',
+    }
+    clean = str(hangup_by or '').strip().lower()
+    return mapping.get(clean)
+
+
 def format_seconds(seconds):
     """Formata segundos para HH:MM:SS"""
     if not seconds:
@@ -360,6 +370,8 @@ def get_calls_report():
                 duracao_falada = max(0, int((call.queuecallercompleteat - call.queuecallerleaveat).total_seconds()))
 
             data['status_calculado'] = status_chamada
+            data['hangup_by'] = call.hangup_by
+            data['hangup_by_label'] = _format_hangup_by_label(call.hangup_by)
             data['fila_destino_transferencia'] = fila_destino
             data['duracao_fila_segundos'] = duracao_fila
             data['duracao_falada_segundos'] = duracao_falada

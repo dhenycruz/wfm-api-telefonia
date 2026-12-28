@@ -504,6 +504,8 @@ class AmiEventProcessor:
             "PeerStatus": self._on_peer_status,
             "DialBegin": self._on_dial_begin,
             "DialEnd": self._on_dial_end,
+            "HangupRequest": self._on_hangup_request,
+            "SoftHangupRequest": self._on_hangup_request,
             "Hangup": self._on_hangup,
             "BlindTransfer": self._on_blind_transfer,
             "AttendedTransfer": self._on_attended_transfer,
@@ -516,6 +518,7 @@ class AmiEventProcessor:
             "AgentCalled": self._on_agent_called,
             "AgentConnect": self._on_agent_connect,
             "AgentComplete": self._on_agent_complete,
+            "AgentRingNoAnswer": self._on_agent_ring_no_answer,
             "QueueCallerAbandon": self._on_queue_caller_abandon,
             "QueueParams": self._on_queue_params,
             "QueueEntry": self._on_queue_entry,
@@ -709,16 +712,21 @@ class AmiEventProcessor:
             "uniqueid": uniqueid,
             "linkedid": linkedid or uniqueid,
             "dest_uniqueid": (event.get("DestUniqueid") or "").strip(),
+            "call_type": call_type,
             "caller": caller_ramal,
             "callee": report_dest_num,
             "started_at": ts,
             "answered_at": None,
+            "first_hangup_by": None,
             "ended": False,
         }
+        if call_type == "internal" and report_dest_num:
+            self._set_agent_incoming_hint(report_dest_num, incoming_kind="direct", ringing_queue=None)
         self._emit(
             "call_event",
             {
                 "event": "internal_ringing",
+                "incoming_kind": "direct" if call_type == "internal" else "outbound",
                 "uniqueid": uniqueid,
                 "calleridnum": caller_ramal,
                 "calleridname": caller_name,
@@ -790,6 +798,74 @@ class AmiEventProcessor:
                 },
             )
 
+    def _set_agent_incoming_hint(
+        self,
+        ramal: Optional[str],
+        *,
+        incoming_kind: Optional[str],
+        ringing_queue: Optional[str] = None,
+    ) -> None:
+        clean = str(ramal or "").strip()
+        if not clean:
+            return
+        agent = self._get_agent_state(clean)
+        if not agent:
+            return
+        agent["incomingCallKind"] = incoming_kind
+        agent["ringingQueue"] = ringing_queue
+        self._save_agent_redis(clean, agent)
+
+    @staticmethod
+    def _resolve_internal_hangup_by(
+        info: Optional[Dict[str, Any]],
+        call_row: CallsReport,
+        event: Dict[str, str],
+    ) -> Optional[str]:
+        if info and info.get("first_hangup_by"):
+            return str(info["first_hangup_by"])
+        ev_uid = (event.get("Uniqueid") or "").strip()
+        ev_chan = (event.get("Channel") or "").strip()
+        call_type = (info.get("call_type") if info else None) or call_row.type
+        caller_num = (info.get("caller") if info else None) or (call_row.calleridnum or "")
+        origin_uid = (info.get("uniqueid") if info else None) or (call_row.uniqueid or "")
+        dest_uid = (info.get("dest_uniqueid") if info else None) or ""
+        callee_num = (info.get("callee") if info else None) or (call_row.connectedlinenum or "")
+
+        is_origin_leg = bool(
+            (ev_uid and origin_uid and ev_uid == origin_uid)
+            or (caller_num and ev_chan.startswith(f"PJSIP/{caller_num}-"))
+        )
+        is_dest_leg = bool(
+            (ev_uid and dest_uid and ev_uid == dest_uid)
+            or (callee_num and ev_chan.startswith(f"PJSIP/{callee_num}-"))
+            or (call_type == "outbound" and ev_chan and caller_num and not ev_chan.startswith(f"PJSIP/{caller_num}-"))
+        )
+        if call_type == "outbound":
+            if is_origin_leg and not is_dest_leg:
+                return "agent"
+            if is_dest_leg:
+                return "caller"
+            return "agent" if ev_uid == origin_uid else None
+        if call_type == "internal":
+            if is_dest_leg and not is_origin_leg:
+                return "agent"
+            if is_origin_leg:
+                return "caller"
+        return None
+
+    def _on_hangup_request(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        linkedid = (event.get("Linkedid") or uniqueid).strip()
+        if not uniqueid:
+            return
+        info, call_row = self._find_internal_call(uniqueid, linkedid)
+        if not call_row or not info or info.get("first_hangup_by"):
+            return
+        if call_row.disposition == "ANSWERED" or info.get("answered_at"):
+            resolved = self._resolve_internal_hangup_by(info, call_row, event)
+            if resolved:
+                info["first_hangup_by"] = resolved
+
     def _on_hangup(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
         linkedid = (event.get("Linkedid") or uniqueid).strip()
@@ -800,6 +876,7 @@ class AmiEventProcessor:
             return
 
         if info:
+            self._set_agent_incoming_hint(info.get("callee"), incoming_kind=None, ringing_queue=None)
             self._internal_calls.pop(info["uniqueid"], None)
             if info.get("ended"):
                 return
@@ -811,6 +888,8 @@ class AmiEventProcessor:
         if call_row.disposition == "ANSWERED" or (info and info.get("answered_at")):
             answered_at = (info.get("answered_at") if info else None) or call_row.queuecallerleaveat or call_row.createdat or ts
             talk_sec = max(0, int((ts - answered_at).total_seconds()))
+            if not call_row.hangup_by:
+                call_row.hangup_by = self._resolve_internal_hangup_by(info, call_row, event)
             call_row.queuecallercomplete = True
             call_row.queuecallercompleteat = ts
             call_row.assigned = True
@@ -823,6 +902,7 @@ class AmiEventProcessor:
                     "uniqueid": call_row.uniqueid,
                     "calleridnum": call_row.calleridnum,
                     "ramal": call_row.connectedlinenum,
+                    "hangup_by": call_row.hangup_by,
                     "talktime": talk_sec,
                     "holdtime": call_row.holdtime or 0,
                     "timestamp": ts.isoformat(),
@@ -1290,8 +1370,10 @@ class AmiEventProcessor:
         if not ramal:
             return
 
+        self._set_agent_incoming_hint(ramal, incoming_kind="queue", ringing_queue=queue_code or None)
         payload = {
             "event": "ringing",
+            "incoming_kind": "queue",
             "uniqueid": report_uid,
             "queue": queue_code,
             "ramal": ramal,
@@ -1300,6 +1382,29 @@ class AmiEventProcessor:
             "timestamp": now_sp().isoformat(),
         }
         self._emit("call_event", payload)
+
+    def _on_agent_ring_no_answer(self, event: Dict[str, str]) -> None:
+        uniqueid = (event.get("Uniqueid") or "").strip()
+        if uniqueid in self._consult_queue_uids:
+            return
+        report_uid = self._resolve_report_uid(uniqueid)
+        queue_code = (event.get("Queue") or "").strip()
+        ramal = extract_ramal_from_interface(event.get("Interface") or event.get("MemberName"))
+        if not ramal:
+            return
+        self._set_agent_incoming_hint(ramal, incoming_kind=None, ringing_queue=None)
+        self._emit(
+            "call_event",
+            {
+                "event": "ring_no_answer",
+                "incoming_kind": "queue",
+                "uniqueid": report_uid,
+                "queue": queue_code,
+                "ramal": ramal,
+                "ringtime": _to_int(event.get("RingTime"), 0),
+                "timestamp": now_sp().isoformat(),
+            },
+        )
 
     def _on_agent_connect(self, event: Dict[str, str]) -> None:
         uniqueid = (event.get("Uniqueid") or "").strip()
@@ -1368,6 +1473,8 @@ class AmiEventProcessor:
             voice_status_time=int(datetime.now(TZ_SAO_PAULO).timestamp() * 1000),
             current_call=active_call,
         )
+        agent_payload["incomingCallKind"] = None
+        agent_payload["ringingQueue"] = None
         self._save_agent_redis(ramal, agent_payload)
 
         if queue_code:
@@ -1406,6 +1513,8 @@ class AmiEventProcessor:
                 call_row.queuecallerleaveat = ts - timedelta(seconds=talk_time)
             call_row.assigned = True
             call_row.disposition = "ANSWERED"
+            if reason in ("caller", "agent", "transfer"):
+                call_row.hangup_by = reason
             if reason == "transfer":
                 call_row.transfer = True
                 if not call_row.transfertype:
@@ -1463,6 +1572,7 @@ class AmiEventProcessor:
                 "uniqueid": report_uid,
                 "queue": queue_code,
                 "ramal": ramal,
+                "hangup_by": call_row.hangup_by if call_row else (reason if reason in ("caller", "agent", "transfer") else None),
                 "talktime": talk_time,
                 "holdtime": hold_time,
                 "timestamp": ts.isoformat(),

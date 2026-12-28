@@ -134,6 +134,7 @@ def _ensure_postgres_compat_columns():
         "ALTER TABLE filas_telefonia ADD COLUMN IF NOT EXISTS servidor VARCHAR(50) NOT NULL DEFAULT 'PABX_PRINCIPAL';",
         "ALTER TABLE telefonia_filas_config ADD COLUMN IF NOT EXISTS ramal_acesso VARCHAR(20);",
         "ALTER TABLE telefonia_filas_config ADD COLUMN IF NOT EXISTS max_wait_seconds INTEGER NOT NULL DEFAULT 300;",
+        "ALTER TABLE calls_report ADD COLUMN IF NOT EXISTS hangup_by VARCHAR(30);",
         "ALTER TABLE funcionarios ADD COLUMN IF NOT EXISTS ramal VARCHAR(20);",
         "ALTER TABLE telefonia_ramais ADD COLUMN IF NOT EXISTS allow_internal_calls BOOLEAN NOT NULL DEFAULT FALSE;",
         "ALTER TABLE telefonia_config ADD COLUMN IF NOT EXISTS transfer_mode VARCHAR(30) NOT NULL DEFAULT 'ambos';",

@@ -2121,6 +2121,156 @@ class TestTelephonyPhase1(unittest.TestCase):
             self.assertIsNotNone(vip_row)
             self.assertEqual(vip_row["max_wait_seconds"], 0)
 
+    def test_hangup_by_persistence_rona_events_and_safe_ami_hangup_fallback(self):
+        from database.models import CallsReport
+        from routes.telefonia_routes import open_ami_client
+
+        # 1. Chamada em fila encerrada pelo demandante (Reason=caller) -> Demandante
+        self.processor.process_event({
+            "Event": "AgentCalled",
+            "Uniqueid": "17985.1",
+            "Linkedid": "17985.1",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "CallerIDNum": "61988887777",
+            "CallerIDName": "Cliente Externo",
+        })
+        self.processor.process_event({
+            "Event": "AgentRingNoAnswer",
+            "Uniqueid": "17985.1",
+            "Linkedid": "17985.1",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "RingTime": "20",
+        })
+        self.processor.process_event({
+            "Event": "AgentConnect",
+            "Uniqueid": "17985.1",
+            "Linkedid": "17985.1",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "CallerIDNum": "61988887777",
+            "CallerIDName": "Cliente Externo",
+            "HoldTime": "22",
+        })
+        self.processor.process_event({
+            "Event": "AgentComplete",
+            "Uniqueid": "17985.1",
+            "Linkedid": "17985.1",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "HoldTime": "22",
+            "TalkTime": "45",
+            "Reason": "caller",
+        })
+        q_caller = CallsReport.query.filter_by(uniqueid="17985.1").first()
+        self.assertIsNotNone(q_caller)
+        self.assertEqual(q_caller.hangup_by, "caller")
+
+        # 2. Chamada em fila encerrada pelo atendente (Reason=agent) -> Atendente
+        self.processor.process_event({
+            "Event": "AgentConnect",
+            "Uniqueid": "17985.2",
+            "Linkedid": "17985.2",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "CallerIDNum": "61977776666",
+            "HoldTime": "5",
+        })
+        self.processor.process_event({
+            "Event": "AgentComplete",
+            "Uniqueid": "17985.2",
+            "Linkedid": "17985.2",
+            "Queue": "atendimento_n1",
+            "Interface": "PJSIP/1001",
+            "HoldTime": "5",
+            "TalkTime": "30",
+            "Reason": "agent",
+        })
+        q_agent = CallsReport.query.filter_by(uniqueid="17985.2").first()
+        self.assertEqual(q_agent.hangup_by, "agent")
+
+        # 3. Chamada externa de saida encerrada primeiro pelo tronco -> Demandante
+        self.processor.process_event({
+            "Event": "DialBegin",
+            "Uniqueid": "17985.3",
+            "Linkedid": "17985.3",
+            "DestUniqueid": "17985.4",
+            "Channel": "PJSIP/1001-00000020",
+            "DestChannel": "PJSIP/numera_trunk-00000021",
+            "CallerIDNum": "1001",
+            "Context": "from-internal",
+            "Exten": "61966665555",
+        })
+        self.processor.process_event({
+            "Event": "DialEnd",
+            "Uniqueid": "17985.3",
+            "Linkedid": "17985.3",
+            "DialStatus": "ANSWER",
+        })
+        self.processor.process_event({
+            "Event": "Hangup",
+            "Uniqueid": "17985.4",
+            "Linkedid": "17985.3",
+            "Channel": "PJSIP/numera_trunk-00000021",
+            "Cause-txt": "Normal Clearing",
+        })
+        out_caller = CallsReport.query.filter_by(uniqueid="17985.3").first()
+        self.assertEqual(out_caller.hangup_by, "caller")
+
+        # 4. /api/calls_report expoe hangup_by e hangup_by_label
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        admin_h = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+        rep = self.client.get("/api/calls_report?busca=61988887777", headers=admin_h)
+        self.assertEqual(rep.status_code, 200)
+        row = rep.get_json()["data"][0]
+        self.assertEqual(row["hangup_by"], "caller")
+        self.assertEqual(row["hangup_by_label"], "Demandante")
+
+        # 5. POST /api/telefonia/operador/desligar sem 'channel' resolve canal ativo da operadora na AMI
+        resp_op = self.client.post(
+            "/api/login",
+            json={"login": "ana.costa", "senha": os.getenv("WFM_OP_DEFAULT_PASSWORD", "op123456")},
+        )
+        op_h = {"Authorization": f"Bearer {resp_op.get_json()['token']}"}
+
+        # Bloqueia operador tentar desligar canal de outro ramal
+        r_forbid = self.client.post(
+            "/api/telefonia/operador/desligar",
+            headers=op_h,
+            json={"channel": "PJSIP/1002-00000099"},
+        )
+        self.assertEqual(r_forbid.status_code, 403)
+
+        fake_ami = MagicMock()
+        fake_ami.core_show_channels.return_value = [
+            {
+                "Channel": "PJSIP/1001-000000aa",
+                "ChannelStateDesc": "Up",
+                "BridgeId": "br-1",
+                "Uniqueid": "17985.50",
+            },
+            {
+                "Channel": "PJSIP/numera_trunk-000000bb",
+                "ChannelStateDesc": "Up",
+                "BridgeId": "br-1",
+                "Uniqueid": "17985.51",
+            },
+        ]
+        fake_ami.hangup.return_value = {"Response": "Success"}
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_ami
+        fake_cm.__exit__.return_value = False
+
+        with patch("routes.telefonia_routes.open_ami_client", return_value=fake_cm):
+            r_hang = self.client.post("/api/telefonia/operador/desligar", headers=op_h, json={})
+        self.assertEqual(r_hang.status_code, 200)
+        self.assertTrue(r_hang.get_json()["ended"])
+        fake_ami.hangup.assert_called_once_with(channel="PJSIP/1001-000000aa")
+
 
 if __name__ == "__main__":
     unittest.main()

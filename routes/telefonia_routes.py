@@ -810,7 +810,8 @@ def _find_agent_active_channel_and_peer(channels: list, ramal: str) -> tuple[str
             ch
             for ch in channels or []
             if str(ch.get("Channel") or "").startswith(prefix)
-            and str(ch.get("ChannelStateDesc") or ch.get("ChannelState") or "").strip().lower() in ("up", "6")
+            and str(ch.get("ChannelStateDesc") or ch.get("ChannelState") or "").strip().lower()
+            in ("up", "6", "ring", "ringing", "4", "5", "dialing")
         ]
     if not candidates:
         return None, None, None
@@ -833,13 +834,30 @@ def _find_agent_active_channel_and_peer(channels: list, ramal: str) -> tuple[str
 def operador_desligar():
     data = request.get_json(silent=True) or {}
     channel = str(data.get("channel") or "").strip()
-    if not channel:
-        return jsonify({"erro": "Campo 'channel' é obrigatório."}), 400
+    ramal_override = data.get("ramal") if _is_manager() else None
+    ramal_cfg = resolve_user_extension(g.usuario, ramal_override=ramal_override)
+
+    if channel:
+        if not _is_manager() and ramal_cfg and not channel.startswith(f"PJSIP/{ramal_cfg.ramal}-"):
+            return jsonify({"erro": "Sem permissão para encerrar canal de outro ramal."}), 403
+        try:
+            with open_ami_client() as ami:
+                resp = ami.hangup(channel=channel)
+            return jsonify({"mensagem": "Chamada encerrada.", "channel": channel, "ended": True, "ami": resp}), 200
+        except (AmiError, OSError) as exc:
+            return jsonify({"erro": f"Falha ao encerrar canal na AMI: {exc}"}), 503
+
+    if not ramal_cfg:
+        return jsonify({"erro": "Ramal não vinculado ao operador."}), 404
 
     try:
         with open_ami_client() as ami:
-            resp = ami.hangup(channel=channel)
-        return jsonify({"mensagem": "Chamada encerrada.", "channel": channel, "ami": resp}), 200
+            channels = ami.core_show_channels()
+            agent_ch, _, _ = _find_agent_active_channel_and_peer(channels, ramal_cfg.ramal)
+            if not agent_ch:
+                return jsonify({"mensagem": "Nenhum canal ativo encontrado no Asterisk.", "ramal": ramal_cfg.ramal, "ended": False}), 200
+            resp = ami.hangup(channel=agent_ch)
+        return jsonify({"mensagem": "Chamada encerrada via AMI.", "ramal": ramal_cfg.ramal, "channel": agent_ch, "ended": True, "ami": resp}), 200
     except (AmiError, OSError) as exc:
         return jsonify({"erro": f"Falha ao encerrar canal na AMI: {exc}"}), 503
 

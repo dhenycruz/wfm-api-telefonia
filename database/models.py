@@ -1057,6 +1057,7 @@ class CallsReport(BaseModel):
     queuecallerexit = db.Column(db.Boolean)
     queuecallerexitat = db.Column(db.DateTime)
     queuecallerexitreason = db.Column(db.String(100))
+    hangup_by = db.Column(db.String(30))
     originalposition = db.Column(db.Integer)
     channel = db.Column(db.String(150))
     connectedlinenum = db.Column(db.String(50))
@@ -1102,6 +1103,7 @@ class CallsReport(BaseModel):
             "queuecallerexit": self.queuecallerexit,
             "queuecallerexitAt": self.queuecallerexitat.isoformat() if self.queuecallerexitat else None,
             "queuecallerexitreason": self.queuecallerexitreason,
+            "hangup_by": self.hangup_by,
             "originalposition": self.originalposition,
             "channel": self.channel,
             "connectedlinenum": self.connectedlinenum,
