@@ -2002,6 +2002,65 @@ class TestTelephonyPhase1(unittest.TestCase):
         self.assertEqual(att_row.transfertype, "ATTENDED")
         self.assertEqual(att_row.transferexten, "1004")
 
+    def test_outbound_trunk_dial_recorded_and_templates_include_trunk_hooks(self):
+        from pathlib import Path
+        from database.models import CallsReport
+
+        root = Path(__file__).resolve().parent.parent
+        pjsip_tmpl = (root / "asterisk" / "templates" / "pjsip.conf.tmpl").read_text(encoding="utf-8")
+        ext_tmpl = (root / "asterisk" / "templates" / "extensions.conf.tmpl").read_text(encoding="utf-8")
+        entrypoint = (root / "asterisk" / "entrypoint.sh").read_text(encoding="utf-8")
+
+        self.assertIn("#tryinclude pjsip_trunk.conf", pjsip_tmpl)
+        self.assertIn("#tryinclude extensions_trunk.conf", ext_tmpl)
+        self.assertIn("exten => _+X.", ext_tmpl)
+        self.assertIn("SIP_TRUNK_ENABLED", entrypoint)
+        self.assertIn("pjsip_trunk.conf", entrypoint)
+
+        # Operadora Ana (1001) disca para numero externo pelo tronco numera_trunk
+        self.processor.process_event({
+            "Event": "DialBegin",
+            "Uniqueid": "17984.10",
+            "Linkedid": "17984.10",
+            "Channel": "PJSIP/1001-00000010",
+            "DestChannel": "PJSIP/numera_trunk-00000011",
+            "CallerIDNum": "1001",
+            "CallerIDName": "Ana Paula Costa",
+            "Context": "from-internal",
+            "Exten": "61999998888",
+        })
+        self.processor.process_event({
+            "Event": "DialEnd",
+            "Uniqueid": "17984.10",
+            "Linkedid": "17984.10",
+            "DialStatus": "ANSWER",
+        })
+        self.processor.process_event({
+            "Event": "Hangup",
+            "Uniqueid": "17984.10",
+            "Linkedid": "17984.10",
+            "Cause-txt": "Normal Clearing",
+        })
+
+        outbound = CallsReport.query.filter_by(uniqueid="17984.10").first()
+        self.assertIsNotNone(outbound)
+        self.assertEqual(outbound.type, "outbound")
+        self.assertEqual(outbound.connectedlinenum, "61999998888")
+        self.assertEqual(outbound.lastassignedto, "OP1001")
+        self.assertEqual(outbound.disposition, "ANSWERED")
+        self.assertTrue(outbound.queuecallercomplete)
+
+        resp_admin = self.client.post(
+            "/api/login",
+            json={"login": "admin", "senha": os.getenv("WFM_ADMIN_DEFAULT_PASSWORD", "admin123")},
+        )
+        admin_h = {"Authorization": f"Bearer {resp_admin.get_json()['token']}"}
+        resp_rep = self.client.get("/api/calls_report?type=outbound&busca=61999998888", headers=admin_h)
+        self.assertEqual(resp_rep.status_code, 200)
+        rows = resp_rep.get_json()["data"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status_calculado"], "Atendida")
+
 
 if __name__ == "__main__":
     unittest.main()

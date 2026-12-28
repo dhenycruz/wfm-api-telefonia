@@ -592,9 +592,15 @@ class AmiEventProcessor:
                     info = item
                     break
         target_uid = info["uniqueid"] if info else uniqueid
-        call_row = CallsReport.query.filter_by(uniqueid=target_uid, type="internal").first()
+        call_row = CallsReport.query.filter(
+            CallsReport.uniqueid == target_uid,
+            CallsReport.type.in_(("internal", "outbound")),
+        ).first()
         if not call_row and linkedid:
-            call_row = CallsReport.query.filter_by(linkedid=linkedid, type="internal").first()
+            call_row = CallsReport.query.filter(
+                CallsReport.linkedid == linkedid,
+                CallsReport.type.in_(("internal", "outbound")),
+            ).first()
         return info, call_row
 
     def _on_dial_begin(self, event: Dict[str, str]) -> None:
@@ -626,7 +632,13 @@ class AmiEventProcessor:
             return
 
         dest_cfg = TelefoniaRamais.query.filter_by(ramal=dest_ramal).first()
-        if not dest_cfg and context not in ("from-internal", "from-transfer", "from-transfer-consult"):
+        is_outbound_trunk = bool(
+            not dest_cfg
+            and exten
+            and len(exten.lstrip("+")) >= 7
+            and context in ("from-internal", "from-internal-restricted", "outbound-trunk")
+        )
+        if not dest_cfg and not is_outbound_trunk and context not in ("from-internal", "from-transfer", "from-transfer-consult"):
             return
         # Ignora discagem direta para ramal de acesso a fila (6001..6004 etc.)
         if TelefoniaFilasConfig.query.filter_by(ramal_acesso=dest_ramal).first():
@@ -638,29 +650,43 @@ class AmiEventProcessor:
 
         ts = now_sp()
         caller_op = self._resolve_operator(caller_ramal) if caller_ramal else None
-        dest_op = self._resolve_operator(dest_ramal)
         raw_caller_name = (event.get("CallerIDName") or "").strip()
         caller_name = (
             raw_caller_name
             if raw_caller_name and raw_caller_name.lower() not in ("unknown", "<unknown>")
             else (caller_op["fullname"] if caller_op else caller_ramal)
         )
-        dest_name = dest_op["fullname"] if dest_op else ((event.get("DestCallerIDName") or "").strip() or dest_ramal)
+        if is_outbound_trunk:
+            call_type = "outbound"
+            report_dest_num = exten
+            raw_dest_name = (event.get("DestCallerIDName") or "").strip()
+            dest_name = (
+                raw_dest_name
+                if raw_dest_name and raw_dest_name.lower() not in ("unknown", "<unknown>")
+                else f"Externo {exten}"
+            )
+            assigned_matricula = caller_op["matricula"] if caller_op else None
+        else:
+            call_type = "internal"
+            report_dest_num = dest_ramal
+            dest_op = self._resolve_operator(dest_ramal)
+            dest_name = dest_op["fullname"] if dest_op else ((event.get("DestCallerIDName") or "").strip() or dest_ramal)
+            assigned_matricula = dest_op["matricula"] if dest_op else None
 
         call_row = CallsReport.query.filter_by(uniqueid=uniqueid).first()
         if not call_row:
             call_row = CallsReport(
                 uniqueid=uniqueid,
                 linkedid=linkedid or uniqueid,
-                type="internal",
+                type=call_type,
                 calleridnum=caller_ramal or None,
                 calleridname=caller_name,
-                connectedlinenum=dest_ramal,
+                connectedlinenum=report_dest_num,
                 connectedlinename=dest_name,
-                lastassignedto=dest_op["matricula"] if dest_op else None,
+                lastassignedto=assigned_matricula,
                 channel=channel or None,
                 context=context or None,
-                exten=exten or dest_ramal,
+                exten=exten or report_dest_num,
                 queue=None,
                 queuecallerjoinat=None,
                 assigned=False,
@@ -673,8 +699,8 @@ class AmiEventProcessor:
             )
             db.session.add(call_row)
         else:
-            call_row.type = "internal"
-            call_row.connectedlinenum = dest_ramal
+            call_row.type = call_type
+            call_row.connectedlinenum = report_dest_num
             call_row.connectedlinename = dest_name
             call_row.disposition = "RINGING"
             call_row.updatedat = ts
@@ -684,7 +710,7 @@ class AmiEventProcessor:
             "linkedid": linkedid or uniqueid,
             "dest_uniqueid": (event.get("DestUniqueid") or "").strip(),
             "caller": caller_ramal,
-            "callee": dest_ramal,
+            "callee": report_dest_num,
             "started_at": ts,
             "answered_at": None,
             "ended": False,
@@ -696,7 +722,7 @@ class AmiEventProcessor:
                 "uniqueid": uniqueid,
                 "calleridnum": caller_ramal,
                 "calleridname": caller_name,
-                "ramal": dest_ramal,
+                "ramal": report_dest_num,
                 "timestamp": ts.isoformat(),
             },
         )

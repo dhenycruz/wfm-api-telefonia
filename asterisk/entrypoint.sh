@@ -123,6 +123,93 @@ done
 cp /etc/asterisk/templates/queues.conf.tmpl /etc/asterisk/queues.conf
 cp /etc/asterisk/templates/extensions.conf.tmpl /etc/asterisk/extensions.conf
 
+# Tronco SIP externo persistente gerado via variáveis de ambiente (.env)
+SIP_TRUNK_ENABLED_NORM="$(printf '%s' "${SIP_TRUNK_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')"
+SIP_TRUNK_NAME_VAL="${SIP_TRUNK_NAME:-numera_trunk}"
+SIP_TRUNK_HOST_VAL="${SIP_TRUNK_HOST:-}"
+SIP_TRUNK_PORT_VAL="${SIP_TRUNK_PORT:-5060}"
+SIP_TRUNK_USER_VAL="${SIP_TRUNK_USER:-}"
+SIP_TRUNK_PASSWORD_VAL="${SIP_TRUNK_PASSWORD:-}"
+SIP_TRUNK_CONTEXT_VAL="${SIP_TRUNK_CONTEXT:-from-trunk}"
+SIP_TRUNK_OUTBOUND_NORM="$(printf '%s' "${SIP_TRUNK_OUTBOUND_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')"
+
+if { [ "${SIP_TRUNK_ENABLED_NORM}" = "true" ] || [ "${SIP_TRUNK_ENABLED_NORM}" = "1" ] || [ "${SIP_TRUNK_ENABLED_NORM}" = "yes" ]; } && \
+   [ -n "${SIP_TRUNK_HOST_VAL}" ] && [ -n "${SIP_TRUNK_USER_VAL}" ] && [ -n "${SIP_TRUNK_PASSWORD_VAL}" ]; then
+    echo "[entrypoint] Configurando tronco SIP '${SIP_TRUNK_NAME_VAL}' (${SIP_TRUNK_HOST_VAL}:${SIP_TRUNK_PORT_VAL})"
+    {
+        printf '; Gerado automaticamente no boot do container via .env\n'
+        printf '[%s]\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'type=registration\n'
+        printf 'transport=transport-udp\n'
+        printf 'outbound_auth=%s\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'server_uri=sip:%s:%s\n' "${SIP_TRUNK_HOST_VAL}" "${SIP_TRUNK_PORT_VAL}"
+        printf 'client_uri=sip:%s@%s:%s\n' "${SIP_TRUNK_USER_VAL}" "${SIP_TRUNK_HOST_VAL}" "${SIP_TRUNK_PORT_VAL}"
+        printf 'contact_user=%s\n' "${SIP_TRUNK_USER_VAL}"
+        printf 'retry_interval=60\n'
+        printf 'forbidden_retry_interval=600\n'
+        printf 'expiration=300\n'
+        printf 'line=yes\n'
+        printf 'endpoint=%s\n\n' "${SIP_TRUNK_NAME_VAL}"
+
+        printf '[%s]\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'type=auth\n'
+        printf 'auth_type=userpass\n'
+        printf 'username=%s\n' "${SIP_TRUNK_USER_VAL}"
+        printf 'password=%s\n\n' "${SIP_TRUNK_PASSWORD_VAL}"
+
+        printf '[%s]\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'type=aor\n'
+        printf 'contact=sip:%s:%s\n' "${SIP_TRUNK_HOST_VAL}" "${SIP_TRUNK_PORT_VAL}"
+        printf 'qualify_frequency=30\n\n'
+
+        printf '[%s]\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'type=endpoint\n'
+        printf 'transport=transport-udp\n'
+        printf 'context=%s\n' "${SIP_TRUNK_CONTEXT_VAL}"
+        printf 'disallow=all\n'
+        printf 'allow=ulaw,alaw\n'
+        printf 'outbound_auth=%s\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'aors=%s\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'from_user=%s\n' "${SIP_TRUNK_USER_VAL}"
+        printf 'from_domain=%s\n' "${SIP_TRUNK_HOST_VAL}"
+        printf 'direct_media=no\n'
+        printf 'rtp_symmetric=yes\n'
+        printf 'force_rport=yes\n'
+        printf 'rewrite_contact=yes\n'
+        printf 'dtmf_mode=rfc4733\n'
+        printf 'timers=no\n\n'
+
+        printf '[%s]\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'type=identify\n'
+        printf 'endpoint=%s\n' "${SIP_TRUNK_NAME_VAL}"
+        printf 'match=%s\n' "${SIP_TRUNK_HOST_VAL}"
+    } > /etc/asterisk/pjsip_trunk.conf
+
+    if [ "${SIP_TRUNK_OUTBOUND_NORM}" = "true" ] || [ "${SIP_TRUNK_OUTBOUND_NORM}" = "1" ] || [ "${SIP_TRUNK_OUTBOUND_NORM}" = "yes" ]; then
+        {
+            printf '[outbound-trunk]\n'
+            printf '; Chamadas externas de saida (8+ digitos) via tronco SIP\n'
+            printf 'exten => _XXXXXXXX.,1,NoOp(Chamada externa via %s -> ${EXTEN})\n' "${SIP_TRUNK_NAME_VAL}"
+            printf ' same => n,Set(__AV_REC_STARTED=1)\n'
+            printf ' same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)\n'
+            printf ' same => n,Set(CALLERID(num)=%s)\n' "${SIP_TRUNK_USER_VAL}"
+            printf ' same => n,Dial(PJSIP/${EXTEN}@%s,60,tT)\n' "${SIP_TRUNK_NAME_VAL}"
+            printf ' same => n,Hangup()\n\n'
+            printf 'exten => _+XXXXXXXX.,1,NoOp(Chamada externa E164 via %s -> ${EXTEN})\n' "${SIP_TRUNK_NAME_VAL}"
+            printf ' same => n,Set(__AV_REC_STARTED=1)\n'
+            printf ' same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav,ab)\n'
+            printf ' same => n,Set(CALLERID(num)=%s)\n' "${SIP_TRUNK_USER_VAL}"
+            printf ' same => n,Dial(PJSIP/${EXTEN:1}@%s,60,tT)\n' "${SIP_TRUNK_NAME_VAL}"
+            printf ' same => n,Hangup()\n'
+        } > /etc/asterisk/extensions_trunk.conf
+    else
+        printf '[outbound-trunk]\n; Discagem externa de saida desativada\n' > /etc/asterisk/extensions_trunk.conf
+    fi
+else
+    printf '; Tronco SIP externo desativado (defina SIP_TRUNK_ENABLED=true no .env)\n' > /etc/asterisk/pjsip_trunk.conf
+    printf '[outbound-trunk]\n; Tronco SIP externo desativado\n' > /etc/asterisk/extensions_trunk.conf
+fi
+
 # Arquivos customizáveis opcionais compartilhados via volume com a wfm-api
 touch /etc/asterisk/custom/pjsip_custom.conf /etc/asterisk/custom/queues_custom.conf /etc/asterisk/custom/extensions_custom.conf
 ln -sf /etc/asterisk/custom/pjsip_custom.conf /etc/asterisk/pjsip_custom.conf
@@ -130,6 +217,6 @@ ln -sf /etc/asterisk/custom/queues_custom.conf /etc/asterisk/queues_custom.conf
 ln -sf /etc/asterisk/custom/extensions_custom.conf /etc/asterisk/extensions_custom.conf
 
 chown -R asterisk:asterisk /var/run/asterisk /etc/asterisk /var/spool/asterisk /var/log/asterisk /var/lib/asterisk
-chmod 600 /etc/asterisk/keys/asterisk.key /etc/asterisk/keys/asterisk.pem
+chmod 600 /etc/asterisk/keys/asterisk.key /etc/asterisk/keys/asterisk.pem /etc/asterisk/pjsip_trunk.conf
 
 exec "$@"

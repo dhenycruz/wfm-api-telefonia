@@ -55,6 +55,9 @@ qualify_frequency=30
 type=auth
 auth_type=userpass
 
+; Tronco SIP externo opcional (gerado via variaveis de ambiente no entrypoint.sh)
+#tryinclude pjsip_trunk.conf
+
 ; Todos os endpoints WebRTC ativos (1001..1999) sao gerados dinamicamente
 ; em pjsip_custom.conf a partir do banco de dados com context por permissao.
 #tryinclude pjsip_custom.conf

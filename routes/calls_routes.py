@@ -325,7 +325,7 @@ def get_calls_report():
                 status_chamada = "Transferida"
             elif call.queuecallercomplete:
                 status_chamada = "Atendida"
-            elif call.type == "internal":
+            elif call.type in ("internal", "outbound"):
                 if call.disposition == "BUSY":
                     status_chamada = "Ocupado"
                 elif call.disposition == "RINGING":

@@ -27,6 +27,8 @@ exten => _6XXX,1,GotoIf($["${DIALPLAN_EXISTS(queues-custom,${EXTEN},1)}" = "1"]?
 ; URA de teste (7000) — usa menu dinâmico gerado pela WFM API quando presente
 exten => 7000,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
 
+include => outbound-trunk
+
 [queues-fallback]
 exten => 6001,1,NoOp(Entrada direta fila atendimento_n1)
  same => n,Answer()
@@ -66,6 +68,8 @@ exten => _1XXX,1,NoOp(Chamada interna bloqueada pelo Admin - ramal ${CALLERID(nu
  same => n,Playback(ss-noservice)
  same => n,Hangup(21)
 
+include => outbound-trunk
+
 [ura-principal]
 exten => s,1,NoOp(URA Principal Fallback - Entrada ${CALLERID(num)})
  same => n,Answer()
@@ -102,7 +106,9 @@ exten => i,1,Playback(/etc/asterisk/custom/sounds/ura_invalida)
  same => n,Goto(s,3)
 
 [from-trunk]
+exten => _+X.,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
 exten => _X.,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
 exten => s,1,GotoIf($["${DIALPLAN_EXISTS(ura-custom,s,1)}" = "1"]?ura-custom,s,1:ura-principal,s,1)
 
+#tryinclude extensions_trunk.conf
 #tryinclude extensions_custom.conf

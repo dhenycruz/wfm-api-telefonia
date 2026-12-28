@@ -73,6 +73,14 @@ services:
       ASTERISK_WG_LOCAL_IP: ${ASTERISK_WG_LOCAL_IP:-}
       ASTERISK_LOCAL_NET: ${ASTERISK_LOCAL_NET:-192.168.0.0/16}
       ASTERISK_SIP_DOMAIN: ${ASTERISK_SIP_DOMAIN:-localhost}
+      SIP_TRUNK_ENABLED: ${SIP_TRUNK_ENABLED:-false}
+      SIP_TRUNK_NAME: ${SIP_TRUNK_NAME:-numera_trunk}
+      SIP_TRUNK_HOST: ${SIP_TRUNK_HOST:-}
+      SIP_TRUNK_PORT: ${SIP_TRUNK_PORT:-5060}
+      SIP_TRUNK_USER: ${SIP_TRUNK_USER:-}
+      SIP_TRUNK_PASSWORD: ${SIP_TRUNK_PASSWORD:-}
+      SIP_TRUNK_CONTEXT: ${SIP_TRUNK_CONTEXT:-from-trunk}
+      SIP_TRUNK_OUTBOUND_ENABLED: ${SIP_TRUNK_OUTBOUND_ENABLED:-true}
     volumes:
       - asterisk_recordings:/var/spool/asterisk/monitor
       - asterisk_custom_config:/etc/asterisk/custom
